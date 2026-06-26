@@ -31,19 +31,9 @@ export class SessionController {
     private readonly authService: AuthService,
   ) {}
 
-  // Transform entity to DTO with lastActive field name
   private transformSession(session: Session, ownerName?: string | null): SessionResponseDto {
     return {
-      id: session.id,
-      name: session.name,
-      status: session.status,
-      phone: session.phone,
-      pushName: session.pushName,
-      connectedAt: session.connectedAt,
-      lastActive: session.lastActiveAt,
-      createdAt: session.createdAt,
-      updatedAt: session.updatedAt,
-      lastError: session.lastError ?? null,
+      ...SessionResponseDto.fromEntity(session),
       ownerName: ownerName ?? null,
     };
   }
@@ -310,7 +300,7 @@ export class SessionController {
     status: 200,
     description: 'Session statistics including counts and memory usage',
   })
-  async getStats(): Promise<{
+  async getStats(@CurrentApiKey() apiKey?: ApiKey): Promise<{
     total: number;
     active: number;
     ready: number;
@@ -318,6 +308,8 @@ export class SessionController {
     byStatus: Record<string, number>;
     memoryUsage: { heapUsed: number; heapTotal: number; rss: number };
   }> {
-    return this.sessionService.getStats();
+    // Scope aggregate stats to the key's allowedSessions so a session-restricted key cannot enumerate
+    // global session counts/status (the route carries no :id for the guard to scope against).
+    return this.sessionService.getStats(apiKey?.allowedSessions);
   }
 }

@@ -57,6 +57,7 @@ describe('SessionService', () => {
       findOne: jest.fn().mockResolvedValue(null),
       create: jest.fn(),
       save: jest.fn().mockResolvedValue(undefined),
+      insert: jest.fn().mockResolvedValue(undefined),
       update: jest.fn().mockResolvedValue({ affected: 1 }),
     };
 
@@ -90,6 +91,8 @@ describe('SessionService', () => {
 
     eventsGateway = {
       emitSessionStatus: jest.fn(),
+      emitSessionAuthenticated: jest.fn(),
+      emitSessionDisconnected: jest.fn(),
       emitMessage: jest.fn(),
       emitMessageSent: jest.fn(),
       emitMessageAck: jest.fn(),
@@ -480,6 +483,50 @@ describe('SessionService', () => {
       expect(mockEngine.destroy).toHaveBeenCalled();
       expect(i.engines.has('sess-uuid-1')).toBe(false);
     });
+
+    it('still re-initializes when the old engine destroy() hangs (time-bounded teardown)', async () => {
+      jest.useFakeTimers();
+      try {
+        const i = internals();
+        // A wedged Chromium: destroy() never resolves — the exact condition that triggers a reconnect.
+        const stuck = { destroy: jest.fn(() => new Promise<void>(() => undefined)) };
+        i.engines.set('sess-uuid-1', stuck);
+
+        const done = i.executeReconnect('sess-uuid-1', createMockSession(), reconnectState);
+        await jest.advanceTimersByTimeAsync(10_000); // teardown timeout elapses
+
+        // The hang no longer blocks reconnection: re-init proceeded instead of wedging forever.
+        expect(stuck.destroy).toHaveBeenCalledTimes(1);
+        expect(engineFactory.create).toHaveBeenCalled();
+        await done;
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('does not stack reconnect timers when scheduled twice back-to-back', () => {
+      jest.useFakeTimers();
+      try {
+        const i = service as unknown as {
+          reconnectStates: Map<
+            string,
+            { attempts: number; timer: NodeJS.Timeout | null; maxAttempts: number; baseDelay: number }
+          >;
+          scheduleReconnect: (id: string, s: Session) => void;
+        };
+        i.reconnectStates.set('sess-uuid-1', { attempts: 0, timer: null, maxAttempts: 5, baseDelay: 5000 });
+
+        // Two disconnect events in a row each schedule a reconnect. The second must clear the
+        // first timer, leaving exactly one pending — otherwise both fire and double-init the engine.
+        i.scheduleReconnect('sess-uuid-1', createMockSession());
+        i.scheduleReconnect('sess-uuid-1', createMockSession());
+
+        expect(jest.getTimerCount()).toBe(1);
+      } finally {
+        jest.clearAllTimers();
+        jest.useRealTimers();
+      }
+    });
   });
 
   describe('engine onError', () => {
@@ -532,6 +579,25 @@ describe('SessionService', () => {
 
       expect(result.lastError).toBeUndefined();
     });
+
+    it('cancels a pending reconnect timer when the engine then errors terminally', async () => {
+      const callbacks = await startAndCapture();
+      jest.useFakeTimers();
+      try {
+        const i = service as unknown as { scheduleReconnect: (id: string, s: Session) => void };
+        // A prior onDisconnected scheduled a reconnect…
+        i.scheduleReconnect('sess-uuid-1', createMockSession());
+        expect(jest.getTimerCount()).toBe(1);
+
+        // …then a terminal failure arrives. It must cancel the pending reconnect so the timer
+        // can't resurrect a session the operator has to manually restart.
+        callbacks.onError?.('fatal browser crash');
+        expect(jest.getTimerCount()).toBe(0);
+      } finally {
+        jest.clearAllTimers();
+        jest.useRealTimers();
+      }
+    });
   });
 
   // ── engine-identity guard: stale-callback isolation ───────────────
@@ -561,6 +627,32 @@ describe('SessionService', () => {
       );
     });
 
+    it('bridges session.authenticated to the socket when the live engine becomes ready', async () => {
+      const callbacks = await startAndCapture();
+      (eventsGateway.emitSessionAuthenticated as jest.Mock).mockClear();
+
+      callbacks.onReady?.('628123', 'Tester');
+
+      expect(eventsGateway.emitSessionAuthenticated).toHaveBeenCalledWith('sess-uuid-1', {
+        phone: '628123',
+        pushName: 'Tester',
+      });
+    });
+
+    it('bridges session.disconnected (with reason) to the socket from the live engine', async () => {
+      const callbacks = await startAndCapture();
+      // The live onDisconnected handler schedules a reconnect timer after emitting; neutralize
+      // it so the test leaves no pending timer (same pattern as the reconnect specs).
+      jest
+        .spyOn(service as unknown as { scheduleReconnect: (id: string, s: unknown) => void }, 'scheduleReconnect')
+        .mockImplementation(() => {});
+      (eventsGateway.emitSessionDisconnected as jest.Mock).mockClear();
+
+      callbacks.onDisconnected?.('socket closed');
+
+      expect(eventsGateway.emitSessionDisconnected).toHaveBeenCalledWith('sess-uuid-1', { reason: 'socket closed' });
+    });
+
     it('ignores onReady from an engine that was torn down (post-stop window)', async () => {
       const callbacks = await startAndCapture();
       enginesOf().delete('sess-uuid-1'); // stop()/forceKill() removes the engine from the live map
@@ -586,7 +678,7 @@ describe('SessionService', () => {
     it('ignores onMessage from a superseded engine (no persist, no webhook)', async () => {
       const callbacks = await startAndCapture();
       enginesOf().set('sess-uuid-1', { marker: 'engine-B' });
-      (messageRepository.save as jest.Mock).mockClear();
+      (messageRepository.insert as jest.Mock).mockClear();
       (webhookService.dispatch as jest.Mock).mockClear();
 
       callbacks.onMessage?.({
@@ -602,7 +694,7 @@ describe('SessionService', () => {
       });
       await new Promise(resolve => setImmediate(resolve));
 
-      expect(messageRepository.save).not.toHaveBeenCalled();
+      expect(messageRepository.insert).not.toHaveBeenCalled();
       expect(webhookService.dispatch).not.toHaveBeenCalled();
     });
   });
@@ -725,6 +817,22 @@ describe('SessionService', () => {
 
       expect(dispatchedEvents('message.ack')).toHaveLength(1);
       expect(dispatchedEvents('message.sent')).toHaveLength(0);
+    });
+
+    it('emits an identical message.ack payload over the socket and the webhook (parity)', async () => {
+      const callbacks = await startAndCaptureCallbacks();
+
+      callbacks.onMessageAck!('wa-out-1', 'read');
+      await flush();
+
+      const ackCalls = (eventsGateway.emitMessageAck as jest.Mock).mock.calls as unknown[][];
+      const socketPayload = ackCalls[0][1] as Record<string, unknown>;
+      const webhookPayload = dispatchedEvents('message.ack')[0][2] as Record<string, unknown>;
+
+      // A socket client coded against the webhook/doc ack shape must see the same fields.
+      expect(socketPayload).toEqual(webhookPayload);
+      expect(socketPayload).toMatchObject({ id: 'wa-out-1', messageId: 'wa-out-1', status: 'read' });
+      expect(socketPayload.ack).toBeDefined();
     });
 
     it("reflects delivery on the stored message: 'delivered' updates status to DELIVERED (#220)", async () => {
@@ -1153,6 +1261,99 @@ describe('SessionService', () => {
       );
       expect(qrStatus).toHaveLength(1);
     });
+
+    it('persists and dispatches message.received only once when the engine re-fires the same message', async () => {
+      const callbacks = await startAndCaptureCallbacks();
+      (messageRepository.insert as jest.Mock).mockReset();
+      (webhookService.dispatch as jest.Mock).mockClear();
+      (messageRepository.insert as jest.Mock)
+        .mockResolvedValueOnce(undefined) // first delivery: new row
+        .mockRejectedValueOnce({
+          driverError: { code: 'SQLITE_CONSTRAINT_UNIQUE', message: 'UNIQUE constraint failed' },
+        }); // re-fire
+
+      const msg = {
+        id: 'wa-1',
+        from: 'peer@c.us',
+        to: 'me@c.us',
+        chatId: 'peer@c.us',
+        body: 'hi',
+        type: 'text',
+        timestamp: 1,
+        fromMe: false,
+        isGroup: false,
+      };
+      callbacks.onMessage?.(msg);
+      await flush();
+      callbacks.onMessage?.(msg); // re-fired engine event
+      await flush();
+
+      expect(messageRepository.insert).toHaveBeenCalledTimes(2);
+      expect(
+        ((webhookService.dispatch as jest.Mock).mock.calls as unknown[][]).filter(c => c[1] === 'message.received'),
+      ).toHaveLength(1);
+    });
+
+    it('still dispatches message.received when the insert fails with a non-constraint error (fail-open)', async () => {
+      const callbacks = await startAndCaptureCallbacks();
+      (messageRepository.insert as jest.Mock).mockReset();
+      (webhookService.dispatch as jest.Mock).mockClear();
+      (messageRepository.insert as jest.Mock).mockRejectedValueOnce(new Error('db down'));
+
+      callbacks.onMessage?.({
+        id: 'wa-2',
+        from: 'peer@c.us',
+        to: 'me@c.us',
+        chatId: 'peer@c.us',
+        body: 'hi',
+        type: 'text',
+        timestamp: 1,
+        fromMe: false,
+        isGroup: false,
+      });
+      await flush();
+
+      expect(
+        ((webhookService.dispatch as jest.Mock).mock.calls as unknown[][]).filter(c => c[1] === 'message.received'),
+      ).toHaveLength(1);
+    });
+
+    // ── persistHistoryMessages collision tolerance ───────────────────
+    describe('persistHistoryMessages collision tolerance', () => {
+      it('uses an insert-or-ignore bulk insert so a colliding history row cannot abort the batch', async () => {
+        const callbacks = await startAndCaptureCallbacks();
+        const execute = jest.fn().mockResolvedValue({ identifiers: [] });
+        const qb = {
+          insert: jest.fn().mockReturnThis(),
+          values: jest.fn().mockReturnThis(),
+          orIgnore: jest.fn().mockReturnThis(),
+          execute,
+        };
+        (messageRepository.createQueryBuilder as jest.Mock) = jest.fn().mockReturnValue(qb);
+        (messageRepository.find as jest.Mock).mockResolvedValue([]); // nothing pre-seen
+        (messageRepository.create as jest.Mock).mockImplementation((data: Record<string, unknown>) => ({ ...data }));
+        (messageRepository.save as jest.Mock).mockClear();
+
+        callbacks.onHistoryMessages?.([
+          {
+            id: 'h1',
+            from: 'peer@c.us',
+            to: 'me@c.us',
+            chatId: 'peer@c.us',
+            body: 'old',
+            type: 'text',
+            timestamp: 1,
+            fromMe: false,
+            isGroup: false,
+          },
+        ]);
+        await flush();
+
+        expect(qb.orIgnore).toHaveBeenCalled();
+        expect(execute).toHaveBeenCalled();
+        expect(messageRepository.save).not.toHaveBeenCalled(); // no longer the throwing path
+      });
+    });
   });
 
   // ── stop ──────────────────────────────────────────────────────────
@@ -1229,6 +1430,22 @@ describe('SessionService', () => {
       expect(stats.disconnected).toBe(1);
       expect(stats.byStatus[SessionStatus.READY]).toBe(2);
       expect(stats.memoryUsage).toBeDefined();
+    });
+
+    it('scopes the stats to a restricted key (active counts only in-scope engines)', async () => {
+      const findSpy = (repository.find as jest.Mock).mockResolvedValue([
+        createMockSession({ id: 'sess-A', status: SessionStatus.READY }),
+      ]);
+      const engines = (service as unknown as { engines: Map<string, unknown> }).engines;
+      engines.set('sess-A', {});
+      engines.set('sess-B', {}); // global engine the scoped key must NOT see counted
+
+      const stats = await service.getStats(['sess-A']);
+
+      expect(findSpy).toHaveBeenCalled(); // scope threaded into findAll
+      expect(stats.total).toBe(1);
+      expect(stats.active).toBe(1); // not 2 (global engines.size)
+      engines.clear();
     });
   });
 
