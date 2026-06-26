@@ -223,6 +223,7 @@
     "details": {
       "title": "Session Details",
       "name": "Name",
+      "owner": "Owner",
       "status": "Status",
       "sessionId": "Session ID",
       "phone": "Phone Number",
@@ -247,6 +248,7 @@
       "failedDesc": "The WhatsApp session failed to start. Open the session to see the reason."
     },
     "card": {
+      "owner": "Owner",
       "phone": "Phone",
       "sessionId": "Session ID",
       "lastActive": "Last Active",
@@ -394,8 +396,14 @@
     "modalTitle": "Create API Key",
     "createdTitle": "API Key Created",
     "createdHint": "Copy this key now. You won't be able to see it again.",
+    "rotatedTitle": "API Key Rotated",
+    "rotatedHint": "This key replaces the previous one. The old key will no longer work.",
     "namePlaceholder": "e.g., Production Key",
     "rolesTitle": "Roles Reference",
+    "allowedSessionsLabel": "Allowed Sessions",
+    "allowedSessionsHint": "Select one or more WhatsApp sessions, or leave this empty and assign sessions later. Admin keys automatically apply to all sessions.",
+    "noSessionsAvailable": "No sessions available yet. You can create the key now and assign sessions later.",
+    "adminScopeHint": "Admin keys can access all sessions.",
     "roles": {
       "admin": "Admin",
       "operator": "Operator",
@@ -416,23 +424,36 @@
     },
     "statuses": {
       "active": "Active",
-      "revoked": "Revoked"
+      "revoked": "Disabled"
     },
     "empty": {
       "title": "No API keys created",
       "description": "Create an API key to authenticate your requests"
     },
+    "scope": {
+      "allSessions": "All sessions",
+      "unassigned": "No sessions assigned",
+      "selectedSessions": "{{count}} allowed sessions"
+    },
     "confirm": {
       "deleteTitle": "Delete API Key",
-      "revokeTitle": "Revoke API Key",
+      "deactivateTitle": "Disable API Key",
+      "activateTitle": "Enable API Key",
+      "rotateTitle": "Rotate API Key",
       "deleteMessage": "Are you sure you want to permanently delete <strong>{{name}}</strong>? This action cannot be undone.",
-      "revokeMessage": "Are you sure you want to revoke <strong>{{name}}</strong>? It will no longer work.",
+      "deactivateMessage": "Are you sure you want to disable <strong>{{name}}</strong>? It will stop working until you enable it again.",
+      "activateMessage": "Are you sure you want to enable <strong>{{name}}</strong>?",
+      "rotateMessage": "Are you sure you want to rotate <strong>{{name}}</strong>? The current key will be disabled and a new one will be created.",
       "delete": "Delete",
-      "revoke": "Revoke"
+      "deactivate": "Disable",
+      "activate": "Enable",
+      "rotate": "Rotate"
     },
     "actions": {
       "copy": "Copy",
-      "revoke": "Revoke",
+      "rotate": "Rotate",
+      "deactivate": "Disable",
+      "activate": "Enable",
       "delete": "Delete"
     }
   },

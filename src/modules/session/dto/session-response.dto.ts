@@ -34,6 +34,12 @@ export class SessionResponseDto {
     example: 'Failed to launch the browser process: spawn /usr/bin/chromium ENOENT',
   })
   lastError?: string | null;
+
+  @ApiPropertyOptional({
+    description: 'Owner name(s) for this session, derived from the non-admin API key allowlist.',
+    example: 'frank',
+  })
+  ownerName?: string | null;
 }
 
 export class QRCodeResponseDto {

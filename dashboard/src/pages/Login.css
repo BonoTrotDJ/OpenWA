@@ -187,16 +187,6 @@
   color: var(--text-secondary);
 }
 
-.login-help a {
-  color: var(--primary);
-  text-decoration: none;
-  font-weight: 500;
-}
-
-.login-help a:hover {
-  text-decoration: underline;
-}
-
 .login-footer {
   margin-top: 2rem;
   display: flex;
@@ -206,25 +196,6 @@
   font-size: 0.75rem;
   color: var(--text-muted);
   text-align: center;
-}
-
-.login-footer .github-link {
-  color: var(--text-muted);
-  transition: color 0.2s;
-}
-
-.login-footer .github-link:hover {
-  color: var(--primary);
-}
-
-.login-footer a {
-  color: var(--text-muted);
-  font-size: 0.75rem;
-  text-decoration: none;
-}
-
-.login-footer a:hover {
-  color: var(--text-secondary);
 }
 
 /* Mobile Responsive */

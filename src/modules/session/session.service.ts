@@ -283,11 +283,19 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
   }
 
   async findAll(allowedSessions?: string[] | null): Promise<Session[]> {
-    // A session-restricted key only lists its own sessions; an unrestricted key (null/empty
-    // allowlist) lists all — mirroring the ApiKeyGuard allowedSessions model so a scoped key
-    // cannot enumerate every session through this aggregate route.
+    // A session-restricted key only lists its own sessions; `null` means unrestricted
+    // (admin/default), while an explicit empty array means "no sessions" and must fail closed.
     const options: FindManyOptions<Session> = { order: { createdAt: 'DESC' } };
-    if (allowedSessions && allowedSessions.length > 0) {
+    if (allowedSessions === null || allowedSessions === undefined) {
+      const sessions = await this.sessionRepository.find(options);
+      return sessions.map(session => this.attachLastError(session));
+    }
+
+    if (allowedSessions.length === 0) {
+      return [];
+    }
+
+    if (allowedSessions.length > 0) {
       options.where = { id: In(allowedSessions) };
     }
     const sessions = await this.sessionRepository.find(options);

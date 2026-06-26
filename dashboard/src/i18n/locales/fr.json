@@ -396,6 +396,10 @@
     "createdHint": "Copiez cette clé maintenant. Vous ne pourrez plus la revoir.",
     "namePlaceholder": "ex : Clé de Production",
     "rolesTitle": "Référence des rôles",
+    "allowedSessionsLabel": "Sessions autorisées",
+    "allowedSessionsHint": "Sélectionnez une ou plusieurs sessions WhatsApp, ou laissez vide pour les attribuer plus tard. Les clés admin s'appliquent automatiquement à toutes les sessions.",
+    "noSessionsAvailable": "Aucune session disponible pour le moment. Vous pouvez créer la clé maintenant et attribuer les sessions plus tard.",
+    "adminScopeHint": "Les clés admin peuvent accéder à toutes les sessions.",
     "roles": {
       "admin": "Administrateur",
       "operator": "Opérateur",
@@ -421,6 +425,11 @@
     "empty": {
       "title": "Aucune clé API créée",
       "description": "Créez une clé API pour authentifier vos requêtes"
+    },
+    "scope": {
+      "allSessions": "Toutes les sessions",
+      "unassigned": "Aucune session attribuée",
+      "selectedSessions": "{{count}} sessions autorisées"
     },
     "confirm": {
       "deleteTitle": "Supprimer la clé API",

@@ -1,7 +1,7 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
-import { UnauthorizedException, NotFoundException } from '@nestjs/common';
+import { UnauthorizedException, NotFoundException, BadRequestException } from '@nestjs/common';
 import { createHash, createHmac } from 'crypto';
 import { AuthService, resolveSeedApiKey } from './auth.service';
 import { ApiKey, ApiKeyRole } from './entities/api-key.entity';
@@ -119,6 +119,36 @@ describe('AuthService', () => {
       expect(repository.create).toHaveBeenCalledWith(expect.objectContaining({ role: ApiKeyRole.ADMIN }));
     });
 
+    it('should create admin keys without session restrictions', async () => {
+      const mockSaved = createMockApiKey({ role: ApiKeyRole.ADMIN, allowedSessions: null });
+      (repository.create as jest.Mock).mockReturnValue(mockSaved);
+      (repository.save as jest.Mock).mockResolvedValue(mockSaved);
+
+      await service.createApiKey({ name: 'Admin Key', role: ApiKeyRole.ADMIN });
+
+      expect(repository.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          role: ApiKeyRole.ADMIN,
+          allowedSessions: null,
+        }),
+      );
+    });
+
+    it('should allow operator keys without session restrictions', async () => {
+      const mockSaved = createMockApiKey({ role: ApiKeyRole.OPERATOR, allowedSessions: [] });
+      (repository.create as jest.Mock).mockReturnValue(mockSaved);
+      (repository.save as jest.Mock).mockResolvedValue(mockSaved);
+
+      await service.createApiKey({ name: 'Operator Key', role: ApiKeyRole.OPERATOR });
+
+      expect(repository.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          role: ApiKeyRole.OPERATOR,
+          allowedSessions: [],
+        }),
+      );
+    });
+
     it('should store the SHA-256 hash, not the raw key', async () => {
       const mockSaved = createMockApiKey();
       (repository.create as jest.Mock).mockReturnValue(mockSaved);
@@ -174,6 +204,17 @@ describe('AuthService', () => {
       expect(result.name).toBe('Updated');
       expect(result.role).toBe(ApiKeyRole.OPERATOR); // unchanged
     });
+
+    it('should clear session restrictions when promoted to admin', async () => {
+      const key = createMockApiKey({ allowedSessions: ['session-A'] });
+      (repository.findOne as jest.Mock).mockResolvedValue(key);
+      (repository.save as jest.Mock).mockImplementation(k => Promise.resolve(k));
+
+      const result = await service.update('uuid-1', { role: ApiKeyRole.ADMIN });
+
+      expect(result.role).toBe(ApiKeyRole.ADMIN);
+      expect(result.allowedSessions).toBeNull();
+    });
   });
 
   // ── delete / revoke ───────────────────────────────────────────────
@@ -205,6 +246,39 @@ describe('AuthService', () => {
       const result = await service.revoke('uuid-1');
 
       expect(result.isActive).toBe(false);
+    });
+  });
+
+  describe('rotate', () => {
+    it('should rotate the existing key in place', async () => {
+      const key = createMockApiKey({
+        id: 'uuid-old',
+        name: 'Frank',
+        role: ApiKeyRole.OPERATOR,
+        allowedIps: ['10.0.0.1'],
+        allowedSessions: ['session-A'],
+        expiresAt: new Date('2027-01-01T00:00:00.000Z'),
+        keyHash: hashKey('old-key'),
+        keyPrefix: 'owa_k1_oldk',
+      });
+      (repository.findOne as jest.Mock).mockResolvedValue(key);
+      (repository.save as jest.Mock).mockImplementation(k => Promise.resolve(k));
+
+      const result = await service.rotate('uuid-old');
+
+      expect(repository.save).toHaveBeenCalledWith(expect.objectContaining({ id: 'uuid-old' }));
+      expect(result.apiKey).toBe(key);
+      expect(result.rawKey).toMatch(/^owa_k1_[a-f0-9]{64}$/);
+      expect(result.apiKey.keyHash).toBe(hashKey(result.rawKey));
+      expect(result.apiKey.keyPrefix).toBe(result.rawKey.substring(0, 12));
+      expect(result.apiKey.isActive).toBe(true);
+    });
+
+    it('should reject admin key rotation from the dashboard list', async () => {
+      const key = createMockApiKey({ role: ApiKeyRole.ADMIN });
+      (repository.findOne as jest.Mock).mockResolvedValue(key);
+
+      await expect(service.rotate('uuid-old')).rejects.toThrow(BadRequestException);
     });
   });
 
@@ -249,6 +323,25 @@ describe('AuthService', () => {
       await service.validateApiKey(rawKey);
 
       expect(repository.save).toHaveBeenCalled(); // persisted after the window
+    });
+
+    it('does not fail auth when the usage-stat write hits a read-only database', async () => {
+      const rawKey = 'readonly-key';
+      const key = createMockApiKey({
+        keyHash: hashKey(rawKey),
+        lastUsedAt: new Date(Date.now() - 5 * 60_000),
+        usageCount: 5,
+      });
+      (repository.findOne as jest.Mock).mockResolvedValue(key);
+      (repository.save as jest.Mock).mockRejectedValueOnce({
+        code: 'SQLITE_READONLY',
+        message: 'SQLITE_READONLY: attempt to write a readonly database',
+      });
+
+      const result = await service.validateApiKey(rawKey);
+
+      expect(result.id).toBe(key.id);
+      expect(repository.save).toHaveBeenCalledTimes(1);
     });
 
     it('should throw UnauthorizedException for invalid key', async () => {
@@ -315,6 +408,57 @@ describe('AuthService', () => {
       await expect(service.validateApiKey('sess-restricted', undefined, 'session-B')).rejects.toThrow(
         'API key not authorized for this session',
       );
+    });
+
+    it('should normalize legacy operator keys without an allowlist to an empty session list', async () => {
+      const key = createMockApiKey({
+        role: ApiKeyRole.OPERATOR,
+        allowedSessions: null,
+        keyHash: hashKey('legacy-operator'),
+      });
+      (repository.findOne as jest.Mock).mockResolvedValue(key);
+      (repository.save as jest.Mock).mockImplementation(k => Promise.resolve(k));
+
+      const result = await service.validateApiKey('legacy-operator');
+
+      expect(result.allowedSessions).toEqual([]);
+    });
+
+    it('should reject operator keys without an allowlist when a session is requested', async () => {
+      const key = createMockApiKey({
+        role: ApiKeyRole.OPERATOR,
+        allowedSessions: null,
+        keyHash: hashKey('legacy-operator'),
+      });
+      (repository.findOne as jest.Mock).mockResolvedValue(key);
+      (repository.save as jest.Mock).mockImplementation(k => Promise.resolve(k));
+
+      await expect(service.validateApiKey('legacy-operator', undefined, 'session-A')).rejects.toThrow(
+        'API key not authorized for this session',
+      );
+    });
+
+    it('should append a newly created session to a non-admin key', async () => {
+      const key = createMockApiKey({ allowedSessions: ['session-A'] });
+      (repository.findOne as jest.Mock).mockResolvedValue(key);
+      (repository.save as jest.Mock).mockImplementation(k => Promise.resolve(k));
+
+      const result = await service.assignSessionToApiKey('uuid-1', 'session-B');
+
+      expect(result.allowedSessions).toEqual(['session-A', 'session-B']);
+      expect(repository.save).toHaveBeenCalledWith(
+        expect.objectContaining({ allowedSessions: ['session-A', 'session-B'] }),
+      );
+    });
+
+    it('should not modify admin keys when assigning a session', async () => {
+      const key = createMockApiKey({ role: ApiKeyRole.ADMIN, allowedSessions: null });
+      (repository.findOne as jest.Mock).mockResolvedValue(key);
+
+      const result = await service.assignSessionToApiKey('uuid-1', 'session-B');
+
+      expect(result.allowedSessions).toBeNull();
+      expect(repository.save).not.toHaveBeenCalled();
     });
   });
 

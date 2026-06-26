@@ -37,14 +37,16 @@ import type { DeliveryStatus } from '../../engine/interfaces/whatsapp-engine.int
 
 /**
  * Whether an API key may subscribe to a session's WebSocket event rooms.
- * An unrestricted key (no `allowedSessions`) may subscribe to anything, including
- * the `*` wildcard. A key scoped to specific sessions may NOT subscribe to `*`
- * (which would receive every session's events) nor to a session outside its
- * allowlist — preventing cross-tenant event leakage (#221).
+ * `allowedSessions === null` means unrestricted admin access. An empty array means
+ * an operator has no session grants yet and must be denied until sessions are added.
+ * A scoped key may not subscribe to `*` or to a session outside its allowlist.
  */
 export function isSessionSubscriptionAllowed(allowedSessions: string[] | null | undefined, sessionId: string): boolean {
-  if (!allowedSessions || allowedSessions.length === 0) {
+  if (allowedSessions == null) {
     return true;
+  }
+  if (allowedSessions.length === 0) {
+    return false;
   }
   if (sessionId === '*') {
     return false;

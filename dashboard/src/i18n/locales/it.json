@@ -223,6 +223,7 @@
     "details": {
       "title": "Dettagli Sessione",
       "name": "Nome",
+      "owner": "Proprietario",
       "status": "Stato",
       "sessionId": "ID Sessione",
       "phone": "Numero di Telefono",
@@ -247,6 +248,7 @@
       "failedDesc": "Avvio della sessione WhatsApp non riuscito. Apri la sessione per vedere il motivo."
     },
     "card": {
+      "owner": "Proprietario",
       "phone": "Telefono",
       "sessionId": "ID Sessione",
       "lastActive": "Ultima Attività",
@@ -394,8 +396,14 @@
     "modalTitle": "Crea Chiave API",
     "createdTitle": "Chiave API Creata",
     "createdHint": "Copia questa chiave ora. Non potrai più visualizzarla.",
+    "rotatedTitle": "Chiave API Rigenerata",
+    "rotatedHint": "Questa chiave sostituisce la precedente. La vecchia non funzionera piu.",
     "namePlaceholder": "es., Chiave di Produzione",
     "rolesTitle": "Riferimento Ruoli",
+    "allowedSessionsLabel": "Sessioni autorizzate",
+    "allowedSessionsHint": "Seleziona una o più sessioni WhatsApp, oppure lascia vuoto e assegna le sessioni in seguito. Le chiavi admin si applicano automaticamente a tutte le sessioni.",
+    "noSessionsAvailable": "Nessuna sessione disponibile al momento. Puoi creare la chiave ora e assegnare le sessioni in seguito.",
+    "adminScopeHint": "Le chiavi admin possono accedere a tutte le sessioni.",
     "roles": {
       "admin": "Amministratore",
       "operator": "Operatore",
@@ -416,23 +424,36 @@
     },
     "statuses": {
       "active": "Attiva",
-      "revoked": "Revocata"
+      "revoked": "Disattivata"
     },
     "empty": {
       "title": "Nessuna chiave API creata",
       "description": "Crea una chiave API per autenticare le tue richieste"
     },
+    "scope": {
+      "allSessions": "Tutte le sessioni",
+      "unassigned": "Nessuna sessione assegnata",
+      "selectedSessions": "{{count}} sessioni autorizzate"
+    },
     "confirm": {
       "deleteTitle": "Elimina Chiave API",
-      "revokeTitle": "Revoca Chiave API",
+      "deactivateTitle": "Disattiva Chiave API",
+      "activateTitle": "Attiva Chiave API",
+      "rotateTitle": "Rigenera Chiave API",
       "deleteMessage": "Sei sicuro di voler eliminare permanentemente <strong>{{name}}</strong>? Questa azione non può essere annullata.",
-      "revokeMessage": "Sei sicuro di voler revocare <strong>{{name}}</strong>? Smetterà di funzionare.",
+      "deactivateMessage": "Sei sicuro di voler disattivare <strong>{{name}}</strong>? Smetterà di funzionare finché non la riattivi.",
+      "activateMessage": "Sei sicuro di voler riattivare <strong>{{name}}</strong>?",
+      "rotateMessage": "Sei sicuro di voler rigenerare <strong>{{name}}</strong>? La chiave attuale verrà disattivata e ne verrà creata una nuova.",
       "delete": "Elimina",
-      "revoke": "Revoca"
+      "deactivate": "Disattiva",
+      "activate": "Attiva",
+      "rotate": "Rigenera"
     },
     "actions": {
       "copy": "Copia",
-      "revoke": "Revoca",
+      "rotate": "Rigenera",
+      "deactivate": "Disattiva",
+      "activate": "Attiva",
       "delete": "Elimina"
     }
   },

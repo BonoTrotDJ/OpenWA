@@ -15,6 +15,7 @@ import { Session } from './entities/session.entity';
 import { ChatSummary } from '../../engine/interfaces/whatsapp-engine.interface';
 import { AuditService } from '../audit/audit.service';
 import { AuditAction } from '../audit/entities/audit-log.entity';
+import { AuthService } from '../auth/auth.service';
 import { RequireRole, CurrentApiKey, SessionScoped } from '../auth/decorators/auth.decorators';
 import { ApiKey, ApiKeyRole } from '../auth/entities/api-key.entity';
 
@@ -27,10 +28,11 @@ export class SessionController {
   constructor(
     private readonly sessionService: SessionService,
     private readonly auditService: AuditService,
+    private readonly authService: AuthService,
   ) {}
 
   // Transform entity to DTO with lastActive field name
-  private transformSession(session: Session): SessionResponseDto {
+  private transformSession(session: Session, ownerName?: string | null): SessionResponseDto {
     return {
       id: session.id,
       name: session.name,
@@ -42,6 +44,7 @@ export class SessionController {
       createdAt: session.createdAt,
       updatedAt: session.updatedAt,
       lastError: session.lastError ?? null,
+      ownerName: ownerName ?? null,
     };
   }
 
@@ -54,8 +57,11 @@ export class SessionController {
     type: SessionResponseDto,
   })
   @ApiResponse({ status: 409, description: 'Session name already exists' })
-  async create(@Body() dto: CreateSessionDto): Promise<Session> {
+  async create(@Body() dto: CreateSessionDto, @CurrentApiKey() apiKey?: ApiKey): Promise<Session> {
     const session = await this.sessionService.create(dto);
+    if (apiKey?.role !== ApiKeyRole.ADMIN) {
+      await this.authService.assignSessionToApiKey(apiKey!.id, session.id);
+    }
     await this.auditService.logInfo(AuditAction.SESSION_CREATED, {
       sessionId: session.id,
       sessionName: session.name,
@@ -72,9 +78,13 @@ export class SessionController {
   })
   async findAll(@CurrentApiKey() apiKey?: ApiKey): Promise<SessionResponseDto[]> {
     // Scope to the key's allowedSessions so a session-restricted key cannot enumerate every
-    // session. A null/empty allowlist (e.g. ADMIN) still lists all.
+    // session. A null allowlist (e.g. ADMIN) lists all; an explicit empty allowlist fails closed.
     const sessions = await this.sessionService.findAll(apiKey?.allowedSessions);
-    return sessions.map(s => this.transformSession(s));
+    const ownerMap =
+      apiKey?.role === ApiKeyRole.ADMIN
+        ? await this.authService.getSessionOwners(sessions.map(session => session.id))
+        : {};
+    return sessions.map(s => this.transformSession(s, ownerMap[s.id]?.join(', ') || null));
   }
 
   @Get(':id')
@@ -86,9 +96,10 @@ export class SessionController {
     type: SessionResponseDto,
   })
   @ApiResponse({ status: 404, description: 'Session not found' })
-  async findOne(@Param('id') id: string): Promise<SessionResponseDto> {
+  async findOne(@Param('id') id: string, @CurrentApiKey() apiKey?: ApiKey): Promise<SessionResponseDto> {
     const session = await this.sessionService.findOne(id);
-    return this.transformSession(session);
+    const ownerMap = apiKey?.role === ApiKeyRole.ADMIN ? await this.authService.getSessionOwners([session.id]) : {};
+    return this.transformSession(session, ownerMap[session.id]?.join(', ') || null);
   }
 
   @Delete(':id')

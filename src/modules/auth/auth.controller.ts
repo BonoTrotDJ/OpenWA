@@ -2,8 +2,8 @@ import { Controller, Get, Post, Put, Delete, Body, Param, HttpCode, HttpStatus }
 import { ApiTags, ApiOperation, ApiResponse } from '@nestjs/swagger';
 import { AuthService } from './auth.service';
 import { CreateApiKeyDto, UpdateApiKeyDto, ApiKeyResponseDto, ApiKeyCreatedResponseDto } from './dto';
-import { RequireRole } from './decorators/auth.decorators';
-import { ApiKeyRole } from './entities/api-key.entity';
+import { CurrentApiKey, RequireRole } from './decorators/auth.decorators';
+import { ApiKey, ApiKeyRole } from './entities/api-key.entity';
 
 @ApiTags('auth')
 @Controller('auth/api-keys')
@@ -40,9 +40,13 @@ export class AuthController {
   @RequireRole(ApiKeyRole.ADMIN)
   @ApiOperation({ summary: 'List all API keys (admin only)' })
   @ApiResponse({ status: 200, type: [ApiKeyResponseDto] })
-  async findAll(): Promise<ApiKeyResponseDto[]> {
+  async findAll(@CurrentApiKey() currentApiKey?: ApiKey): Promise<ApiKeyResponseDto[]> {
     const keys = await this.authService.findAll();
-    return keys.map(k => ({
+    const visibleKeys =
+      currentApiKey?.role === ApiKeyRole.ADMIN
+        ? keys.filter(key => !(key.role === ApiKeyRole.ADMIN && key.name === currentApiKey.name))
+        : keys;
+    return visibleKeys.map(k => ({
       id: k.id,
       name: k.name,
       keyPrefix: k.keyPrefix,
@@ -126,6 +130,49 @@ export class AuthController {
       lastUsedAt: k.lastUsedAt || undefined,
       usageCount: k.usageCount,
       createdAt: k.createdAt,
+    };
+  }
+
+  @Post(':id/activate')
+  @RequireRole(ApiKeyRole.ADMIN)
+  @ApiOperation({ summary: 'Activate API key (admin only)' })
+  @ApiResponse({ status: 200, type: ApiKeyResponseDto })
+  async activate(@Param('id') id: string): Promise<ApiKeyResponseDto> {
+    const k = await this.authService.activate(id);
+    return {
+      id: k.id,
+      name: k.name,
+      keyPrefix: k.keyPrefix,
+      role: k.role,
+      allowedIps: k.allowedIps || undefined,
+      allowedSessions: k.allowedSessions || undefined,
+      isActive: k.isActive,
+      expiresAt: k.expiresAt || undefined,
+      lastUsedAt: k.lastUsedAt || undefined,
+      usageCount: k.usageCount,
+      createdAt: k.createdAt,
+    };
+  }
+
+  @Post(':id/rotate')
+  @RequireRole(ApiKeyRole.ADMIN)
+  @ApiOperation({ summary: 'Rotate API key (admin only)' })
+  @ApiResponse({ status: 200, type: ApiKeyCreatedResponseDto })
+  async rotate(@Param('id') id: string): Promise<ApiKeyCreatedResponseDto> {
+    const { apiKey, rawKey } = await this.authService.rotate(id);
+    return {
+      id: apiKey.id,
+      name: apiKey.name,
+      keyPrefix: apiKey.keyPrefix,
+      role: apiKey.role,
+      allowedIps: apiKey.allowedIps || undefined,
+      allowedSessions: apiKey.allowedSessions || undefined,
+      isActive: apiKey.isActive,
+      expiresAt: apiKey.expiresAt || undefined,
+      lastUsedAt: apiKey.lastUsedAt || undefined,
+      usageCount: apiKey.usageCount,
+      createdAt: apiKey.createdAt,
+      apiKey: rawKey,
     };
   }
 }

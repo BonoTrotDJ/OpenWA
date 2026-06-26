@@ -4,14 +4,16 @@ import { MessageSquare, Send, Webhook, Activity, ArrowUpRight, ArrowDownRight, L
 import { useDocumentTitle } from '../hooks/useDocumentTitle';
 import { useSessionsQuery, useSessionStatsQuery, useWebhooksQuery, useStopSessionMutation } from '../hooks/queries';
 import { PageHeader } from '../components/PageHeader';
+import { useRole } from '../hooks/useRole';
 import './Dashboard.css';
 
 export function Dashboard() {
   const { t } = useTranslation();
   useDocumentTitle(t('dashboard.title'));
   const navigate = useNavigate();
+  const { isAdmin } = useRole();
   const { data: sessions = [], isLoading: loadingSessions, error: sessionsError } = useSessionsQuery();
-  const { data: stats } = useSessionStatsQuery();
+  const { data: stats } = useSessionStatsQuery(isAdmin);
   const { data: webhooks = [] } = useWebhooksQuery();
   const stopMutation = useStopSessionMutation();
   const loading = loadingSessions;
@@ -21,6 +23,10 @@ export function Dashboard() {
       ? t('dashboard.loadError')
       : null;
   const webhookCount = webhooks.length;
+  const visibleSessionCount = sessions.length;
+  const visibleActiveCount = sessions.filter(session => session.status === 'ready').length;
+  const scopedSessionCount = isAdmin ? stats?.total ?? visibleSessionCount : visibleSessionCount;
+  const scopedActiveCount = isAdmin ? stats?.active ?? visibleActiveCount : visibleActiveCount;
 
   const handleDisconnect = async (id: string) => {
     try {
@@ -33,9 +39,9 @@ export function Dashboard() {
   const statsCards = [
     {
       label: t('dashboard.stats.activeSessions'),
-      value: stats?.active ?? 0,
+      value: scopedActiveCount,
       icon: MessageSquare,
-      trend: `+${stats?.ready ?? 0}`,
+      trend: scopedActiveCount > 0 ? `+${scopedActiveCount}` : '0',
       trendUp: true,
     },
     { label: t('dashboard.stats.messagesToday'), value: '—', icon: Send, trend: '0', trendUp: null },
@@ -81,8 +87,8 @@ export function Dashboard() {
         title={t('dashboard.title')}
         subtitle={t('dashboard.subtitle')}
         badge={
-          <span className={`status-badge ${stats && stats.ready > 0 ? 'connected' : 'disconnected'}`}>
-            {stats && stats.ready > 0 ? t('common.connected') : t('common.disconnected')}
+          <span className={`status-badge ${scopedActiveCount > 0 ? 'connected' : 'disconnected'}`}>
+            {scopedActiveCount > 0 ? t('common.connected') : t('common.disconnected')}
           </span>
         }
       />
@@ -110,7 +116,7 @@ export function Dashboard() {
         <div className="section-header">
           <h2>{t('dashboard.sessionsOverview')}</h2>
           <span className="section-subtitle">
-            {t('dashboard.showingSessions', { shown: sessions.length, total: stats?.total ?? 0 })}
+            {t('dashboard.showingSessions', { shown: visibleSessionCount, total: scopedSessionCount })}
           </span>
         </div>
 

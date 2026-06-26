@@ -13,7 +13,7 @@ export function Sessions() {
   const { t } = useTranslation();
   useDocumentTitle(t('sessions.title'));
   const toast = useToast();
-  const { canWrite } = useRole();
+  const { canWrite, isAdmin } = useRole();
   const [sessions, setSessions] = useState<Session[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -77,35 +77,37 @@ export function Sessions() {
   const qrRefreshInterval = useRef<ReturnType<typeof setInterval> | null>(null);
   const currentSessionName = useRef<string>('');
 
-  const fetchQR = useCallback(async (sessionId: string) => {
-    // Guard: if session is already connected, stop polling immediately.
-    const currentSession = sessions.find(s => s.id === sessionId);
-    if (currentSession?.status === 'ready') {
-      setQrData(null);
-      currentSessionName.current = '';
-      return;
-    }
-    try {
-      const qr = await sessionApi.getQR(sessionId);
-      setQrData({ sessionId, sessionName: currentSessionName.current, qrCode: qr.qrCode });
-      if (qr.status === 'ready') {
+  const fetchQR = useCallback(
+    async (sessionId: string) => {
+      // Guard: if session is already connected, stop polling immediately.
+      const currentSession = sessions.find(s => s.id === sessionId);
+      if (currentSession?.status === 'ready') {
         setQrData(null);
         currentSessionName.current = '';
-        fetchSessions();
+        return;
       }
-    } catch {
-      // Keep qrData alive so the polling interval keeps retrying until the QR
-      // is ready. Only stop polling if the session itself has failed.
-      const updated = await sessionApi.get(sessionId).catch(() => null);
-      const stillInitializing = updated &&
-        ['initializing', 'connecting', 'qr_ready'].includes(updated.status);
-      if (!stillInitializing) {
-        setQrData(null);
-        currentSessionName.current = '';
-        fetchSessions();
+      try {
+        const qr = await sessionApi.getQR(sessionId);
+        setQrData({ sessionId, sessionName: currentSessionName.current, qrCode: qr.qrCode });
+        if (qr.status === 'ready') {
+          setQrData(null);
+          currentSessionName.current = '';
+          fetchSessions();
+        }
+      } catch {
+        // Keep qrData alive so the polling interval keeps retrying until the QR
+        // is ready. Only stop polling if the session itself has failed.
+        const updated = await sessionApi.get(sessionId).catch(() => null);
+        const stillInitializing = updated && ['initializing', 'connecting', 'qr_ready'].includes(updated.status);
+        if (!stillInitializing) {
+          setQrData(null);
+          currentSessionName.current = '';
+          fetchSessions();
+        }
       }
-    }
-  }, [sessions]);
+    },
+    [sessions],
+  );
 
   useEffect(() => {
     if (qrData) {
@@ -144,7 +146,9 @@ export function Sessions() {
       setSessions(sessions.filter(s => s.id !== id));
       toast.success(
         t('sessions.delete.successTitle'),
-        session ? t('sessions.delete.successDescNamed', { name: session.name }) : t('sessions.delete.successDescGeneric'),
+        session
+          ? t('sessions.delete.successDescNamed', { name: session.name })
+          : t('sessions.delete.successDescGeneric'),
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : t('sessions.delete.errorDefault');
@@ -379,9 +383,15 @@ export function Sessions() {
                 <>
                   <img src={qrData.qrCode} alt="QR" style={{ maxWidth: '280px', borderRadius: '12px' }} />
                   <div className="qr-instructions">
-                    <p className="qr-step"><Trans i18nKey="sessions.qr.step1" components={{ strong: <strong /> }} /></p>
-                    <p className="qr-step"><Trans i18nKey="sessions.qr.step2" components={{ strong: <strong /> }} /></p>
-                    <p className="qr-step"><Trans i18nKey="sessions.qr.step3" components={{ strong: <strong /> }} /></p>
+                    <p className="qr-step">
+                      <Trans i18nKey="sessions.qr.step1" components={{ strong: <strong /> }} />
+                    </p>
+                    <p className="qr-step">
+                      <Trans i18nKey="sessions.qr.step2" components={{ strong: <strong /> }} />
+                    </p>
+                    <p className="qr-step">
+                      <Trans i18nKey="sessions.qr.step3" components={{ strong: <strong /> }} />
+                    </p>
                   </div>
                   <p className="qr-auto-refresh">
                     <RefreshCw size={14} className="spin-slow" /> {t('sessions.qr.autoRefresh')}
@@ -413,9 +423,17 @@ export function Sessions() {
                   <span className="detail-label">{t('sessions.details.name')}</span>
                   <span className="detail-value">{selectedSession.name}</span>
                 </div>
+                {isAdmin && selectedSession.ownerName ? (
+                  <div className="detail-item">
+                    <span className="detail-label">{t('sessions.details.owner')}</span>
+                    <span className="detail-value">{selectedSession.ownerName}</span>
+                  </div>
+                ) : null}
                 <div className="detail-item">
                   <span className="detail-label">{t('sessions.details.status')}</span>
-                  <span className={`status-badge ${selectedSession.status}`}>{formatStatus(selectedSession.status)}</span>
+                  <span className={`status-badge ${selectedSession.status}`}>
+                    {formatStatus(selectedSession.status)}
+                  </span>
                 </div>
                 <div className="detail-item">
                   <span className="detail-label">{t('sessions.details.sessionId')}</span>
@@ -432,7 +450,9 @@ export function Sessions() {
                 <div className="detail-item">
                   <span className="detail-label">{t('sessions.details.lastActive')}</span>
                   <span className="detail-value">
-                    {selectedSession.lastActive ? new Date(selectedSession.lastActive).toLocaleString() : t('common.never')}
+                    {selectedSession.lastActive
+                      ? new Date(selectedSession.lastActive).toLocaleString()
+                      : t('common.never')}
                   </span>
                 </div>
               </div>
@@ -519,7 +539,14 @@ export function Sessions() {
           filteredSessions.map(session => (
             <div key={session.id} className="session-card">
               <div className="card-header">
-                <h3 title={session.name}>{session.name}</h3>
+                <div className="session-title-wrap">
+                  <h3 title={session.name}>{session.name}</h3>
+                  {isAdmin && session.ownerName ? (
+                    <span className="session-owner">
+                      {t('sessions.card.owner')}: {session.ownerName}
+                    </span>
+                  ) : null}
+                </div>
                 <span className={`status-pill ${session.status}`}>{formatStatus(session.status)}</span>
               </div>
 

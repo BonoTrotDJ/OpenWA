@@ -1,10 +1,10 @@
 #!/bin/sh
-# Runs as root (via dumb-init). Fixes named-volume ownership then drops to the
-# openwa user via gosu so the Node process never holds root privileges.
+# Runs as root (via dumb-init). Fixes data-dir ownership then drops to the
+# `node` user so the Node process runs as the same UID/GID that owns the bind mount.
 set -e
 
 mkdir -p /app/data/sessions /app/data/media /app/data/plugins
-chown -R openwa:openwa /app/data
+chown -R node:node /app/data
 
 # Chromium leaves SingletonLock/SingletonSocket/SingletonCookie in each session profile and does
 # not remove them on an unclean shutdown; stale locks block the next launch ("profile appears to be
@@ -22,9 +22,9 @@ if ! mkdir -p "${XDG_CONFIG_HOME:-/tmp/.config}" "${XDG_CACHE_HOME:-/tmp/.cache}
   echo "       Without it Chromium cannot launch and sessions will fail (#254)." >&2
   exit 1
 fi
-chown openwa:openwa "${XDG_CONFIG_HOME:-/tmp/.config}" "${XDG_CACHE_HOME:-/tmp/.cache}"
+chown node:node "${XDG_CONFIG_HOME:-/tmp/.config}" "${XDG_CACHE_HOME:-/tmp/.cache}"
 
 # "$@" = CMD from Dockerfile (default: node dist/main).
 # gosu performs exec, so the node process replaces this shell and becomes the
 # direct child of dumb-init (PID 1), which can therefore forward SIGTERM cleanly.
-exec gosu openwa "$@"
+exec gosu node "$@"

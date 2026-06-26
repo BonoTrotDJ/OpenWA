@@ -10,8 +10,8 @@ describe('isSessionSubscriptionAllowed (WS session-scope enforcement)', () => {
     expect(isSessionSubscriptionAllowed(null, 'sess-1')).toBe(true);
   });
 
-  it('allows an unrestricted key (empty allowedSessions) to subscribe to *', () => {
-    expect(isSessionSubscriptionAllowed([], '*')).toBe(true);
+  it('forbids an operator with no sessions from subscribing to *', () => {
+    expect(isSessionSubscriptionAllowed([], '*')).toBe(false);
   });
 
   it('forbids a session-scoped key from subscribing to the * wildcard', () => {

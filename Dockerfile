@@ -67,7 +67,8 @@ RUN apt-get update && apt-get install -y \
 ENV PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium
 ENV PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true
 
-# Create app user for security
+# Create a matching runtime user for the bind-mounted data directory.
+# The official Node base image already ships with a `node` user/group at uid/gid 1000.
 RUN groupadd -r openwa && useradd -r -g openwa openwa
 
 WORKDIR /app
@@ -100,7 +101,7 @@ ENV HOME=/app/data
 ENV XDG_CONFIG_HOME=/tmp/.config
 ENV XDG_CACHE_HOME=/tmp/.cache
 
-# Copy entrypoint: runs as root to fix named-volume ownership, then drops to openwa via gosu
+# Copy entrypoint: runs as root to fix data ownership, then drops to the `node` user via gosu
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 
@@ -113,6 +114,6 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
 
 # dumb-init is PID 1 and handles signal forwarding.
 # It execs docker-entrypoint.sh (as root), which fixes volume ownership and
-# then drops to the openwa user via gosu before starting the node process.
+# then drops to the node user via gosu before starting the node process.
 ENTRYPOINT ["dumb-init", "--", "/usr/local/bin/docker-entrypoint.sh"]
 CMD ["node", "dist/main"]

@@ -22,6 +22,7 @@ export interface Session {
   status: 'created' | 'idle' | 'initializing' | 'connecting' | 'qr_ready' | 'ready' | 'disconnected' | 'failed';
   phone?: string;
   pushName?: string;
+  ownerName?: string | null;
   lastActive?: string;
   createdAt: string;
   updatedAt: string;
@@ -469,6 +470,8 @@ export const apiKeyApi = {
     }),
   delete: (id: string) => request<void>(`/auth/api-keys/${id}`, { method: 'DELETE' }),
   revoke: (id: string) => request<ApiKey>(`/auth/api-keys/${id}/revoke`, { method: 'POST' }),
+  activate: (id: string) => request<ApiKey>(`/auth/api-keys/${id}/activate`, { method: 'POST' }),
+  rotate: (id: string) => request<ApiKey>(`/auth/api-keys/${id}/rotate`, { method: 'POST' }),
 };
 
 // =============================================================================
@@ -627,7 +630,10 @@ export interface PluginConfigSchema {
   properties: Record<string, PluginConfigField>;
 }
 
-export interface PluginI18nText { title?: string; description?: string }
+export interface PluginI18nText {
+  title?: string;
+  description?: string;
+}
 export interface PluginI18nLocale {
   name?: string;
   description?: string;

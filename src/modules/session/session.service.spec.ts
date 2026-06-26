@@ -272,15 +272,14 @@ describe('SessionService', () => {
       });
     });
 
-    it('returns all sessions for an unrestricted key (null/empty allowlist)', async () => {
+    it('returns all sessions for an unrestricted key and none for an explicit empty allowlist', async () => {
       (repository.find as jest.Mock).mockResolvedValue([]);
 
       await service.findAll(null);
       await service.findAll([]);
 
-      expect(repository.find).toHaveBeenCalledTimes(2);
+      expect(repository.find).toHaveBeenCalledTimes(1);
       expect(repository.find).toHaveBeenNthCalledWith(1, { order: { createdAt: 'DESC' } });
-      expect(repository.find).toHaveBeenNthCalledWith(2, { order: { createdAt: 'DESC' } });
     });
   });
 

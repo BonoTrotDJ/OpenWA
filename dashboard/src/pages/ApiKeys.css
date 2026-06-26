@@ -35,6 +35,11 @@
   background: var(--primary-hover);
 }
 
+.btn-primary:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
 .api-keys-content {
   display: flex;
   flex-direction: column;
@@ -92,15 +97,86 @@
 }
 
 .name-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
   font-weight: 500;
   color: var(--text-primary);
+}
+
+.name-cell-title {
   white-space: nowrap;
+}
+
+.name-cell-subtitle {
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+  line-height: 1.2;
 }
 
 .key-cell {
   display: flex;
   align-items: center;
   gap: 0.5rem;
+}
+
+.field-hint {
+  margin: -0.25rem 0 0.5rem;
+  font-size: 0.8125rem;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+
+.session-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  max-height: 240px;
+  overflow: auto;
+  padding-right: 0.25rem;
+}
+
+.session-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.75rem;
+  padding: 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-light);
+  cursor: pointer;
+}
+
+.session-option input {
+  margin-top: 0.2rem;
+  flex-shrink: 0;
+}
+
+.session-option-content {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  min-width: 0;
+}
+
+.session-option-title {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.session-option-meta {
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+  word-break: break-all;
+}
+
+.session-picker-state {
+  padding: 0.75rem;
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  color: var(--text-secondary);
+  background: var(--bg-light);
+  font-size: 0.875rem;
 }
 
 .key-cell code {
@@ -371,6 +447,10 @@
     font-weight: 600;
     display: block;
     color: var(--text-primary);
+  }
+
+  .keys-table tbody tr.table-row td:first-child .name-cell-subtitle {
+    display: block;
   }
 
   /* Key cell */

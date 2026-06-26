@@ -1,4 +1,10 @@
-import { Injectable, NotFoundException, UnauthorizedException, OnModuleInit } from '@nestjs/common';
+import {
+  Injectable,
+  NotFoundException,
+  UnauthorizedException,
+  OnModuleInit,
+  BadRequestException,
+} from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { randomBytes } from 'crypto';
@@ -37,6 +43,8 @@ export class AuthService implements OnModuleInit {
   private static readonly STAT_FLUSH_INTERVAL_MS = 60_000;
   /** keyId -> usage increments observed but not yet persisted (flushed on the next windowed write). */
   private readonly pendingUsage = new Map<string, number>();
+  /** When the DB is read-only, stop trying to persist usage counters so auth stays functional. */
+  private usageStatsPersistenceDisabled = false;
 
   constructor(
     @InjectRepository(ApiKey, 'main')
@@ -108,6 +116,7 @@ export class AuthService implements OnModuleInit {
       keyHash,
       keyPrefix,
       role,
+      allowedSessions: role === ApiKeyRole.ADMIN ? null : [],
     });
 
     return this.apiKeyRepository.save(apiKey);
@@ -119,13 +128,16 @@ export class AuthService implements OnModuleInit {
     const keyHash = this.hashKey(rawKey);
     const keyPrefix = rawKey.substring(0, 12);
 
+    const role = dto.role || ApiKeyRole.OPERATOR;
+    const allowedSessions = this.normalizeAllowedSessions(role, dto.allowedSessions);
+
     const apiKey = this.apiKeyRepository.create({
       name: dto.name,
       keyHash,
       keyPrefix,
-      role: dto.role || ApiKeyRole.OPERATOR,
+      role,
       allowedIps: dto.allowedIps || null,
-      allowedSessions: dto.allowedSessions || null,
+      allowedSessions,
       expiresAt: dto.expiresAt ? new Date(dto.expiresAt) : null,
     });
 
@@ -145,6 +157,34 @@ export class AuthService implements OnModuleInit {
     });
   }
 
+  async getSessionOwners(sessionIds: string[]): Promise<Record<string, string[]>> {
+    const wanted = new Set(sessionIds);
+    if (wanted.size === 0) {
+      return {};
+    }
+
+    const keys = await this.apiKeyRepository.find();
+    const owners: Record<string, string[]> = {};
+
+    for (const key of keys) {
+      if (!key.isActive || key.role === ApiKeyRole.ADMIN) {
+        continue;
+      }
+
+      for (const sessionId of key.allowedSessions ?? []) {
+        if (!wanted.has(sessionId)) {
+          continue;
+        }
+        owners[sessionId] ??= [];
+        if (!owners[sessionId].includes(key.name)) {
+          owners[sessionId].push(key.name);
+        }
+      }
+    }
+
+    return owners;
+  }
+
   async findOne(id: string): Promise<ApiKey> {
     const apiKey = await this.apiKeyRepository.findOne({ where: { id } });
     if (!apiKey) {
@@ -156,10 +196,18 @@ export class AuthService implements OnModuleInit {
   async update(id: string, dto: UpdateApiKeyDto): Promise<ApiKey> {
     const apiKey = await this.findOne(id);
 
+    const nextRole = dto.role ?? apiKey.role;
+
     if (dto.name) apiKey.name = dto.name;
     if (dto.role) apiKey.role = dto.role;
     if (dto.allowedIps !== undefined) apiKey.allowedIps = dto.allowedIps;
-    if (dto.allowedSessions !== undefined) apiKey.allowedSessions = dto.allowedSessions;
+    if (dto.allowedSessions !== undefined) {
+      apiKey.allowedSessions = this.normalizeAllowedSessions(nextRole, dto.allowedSessions);
+    } else if (dto.role === ApiKeyRole.ADMIN) {
+      apiKey.allowedSessions = null;
+    } else if (dto.role === ApiKeyRole.OPERATOR && apiKey.allowedSessions === null) {
+      apiKey.allowedSessions = [];
+    }
     if (dto.expiresAt !== undefined) apiKey.expiresAt = dto.expiresAt ? new Date(dto.expiresAt) : null;
 
     return this.apiKeyRepository.save(apiKey);
@@ -185,12 +233,56 @@ export class AuthService implements OnModuleInit {
     return this.apiKeyRepository.save(apiKey);
   }
 
+  async activate(id: string): Promise<ApiKey> {
+    const apiKey = await this.findOne(id);
+    apiKey.isActive = true;
+    return this.apiKeyRepository.save(apiKey);
+  }
+
+  async rotate(id: string): Promise<{ apiKey: ApiKey; rawKey: string }> {
+    const apiKey = await this.findOne(id);
+    if (apiKey.role === ApiKeyRole.ADMIN) {
+      throw new BadRequestException('Admin API keys cannot be rotated from the dashboard list');
+    }
+    const rawKey = `owa_k1_${randomBytes(32).toString('hex')}`;
+    apiKey.keyHash = this.hashKey(rawKey);
+    apiKey.keyPrefix = rawKey.substring(0, 12);
+    const rotated = await this.apiKeyRepository.save(apiKey);
+
+    this.logger.log(`API key rotated: ${apiKey.name}`, {
+      keyId: apiKey.id,
+      action: 'api_key_rotated',
+    });
+
+    return { apiKey: rotated, rawKey };
+  }
+
+  async assignSessionToApiKey(id: string, sessionId: string): Promise<ApiKey> {
+    const apiKey = await this.findOne(id);
+
+    if (apiKey.role === ApiKeyRole.ADMIN) {
+      return apiKey;
+    }
+
+    const currentSessions = apiKey.allowedSessions ?? [];
+    if (currentSessions.includes(sessionId)) {
+      return apiKey;
+    }
+
+    apiKey.allowedSessions = [...currentSessions, sessionId];
+    return this.apiKeyRepository.save(apiKey);
+  }
+
   async validateApiKey(rawKey: string, clientIp?: string, sessionId?: string): Promise<ApiKey> {
     const keyHash = this.hashKey(rawKey);
     const apiKey = await this.apiKeyRepository.findOne({ where: { keyHash } });
 
     if (!apiKey) {
       throw new UnauthorizedException('Invalid API key');
+    }
+
+    if (apiKey.role !== ApiKeyRole.ADMIN && apiKey.allowedSessions == null) {
+      apiKey.allowedSessions = [];
     }
 
     if (!apiKey.isActive) {
@@ -216,16 +308,22 @@ export class AuthService implements OnModuleInit {
       }
     }
 
-    // Check session restriction
-    if (apiKey.allowedSessions && apiKey.allowedSessions.length > 0 && sessionId) {
-      if (!apiKey.allowedSessions.includes(sessionId)) {
+    // Check session restriction. Admin keys remain unrestricted; operator keys are limited to
+    // their assigned sessions when an allowlist is configured. Legacy operator keys without an
+    // allowlist are tolerated so existing deployments do not hard-fail on upgrade.
+    if (apiKey.role !== ApiKeyRole.ADMIN && sessionId) {
+      if (
+        !apiKey.allowedSessions ||
+        apiKey.allowedSessions.length === 0 ||
+        !apiKey.allowedSessions.includes(sessionId)
+      ) {
         throw new UnauthorizedException('API key not authorized for this session');
       }
     }
 
     // Update usage stats — coalesced. Validation above is unchanged/synchronous; only
-    // the stat WRITE is throttled to at most once per key per window. usageCount stays
-    // accurate via an in-memory accumulator; the returned object reflects the true count.
+    // the stat WRITE is throttled to at most once per key per window. If the DB is read-only,
+    // the request still succeeds and stats become best-effort instead of hard-failing auth.
     const pending = (this.pendingUsage.get(apiKey.id) ?? 0) + 1;
     const previousLastUsedAt = apiKey.lastUsedAt;
     apiKey.lastUsedAt = new Date();
@@ -234,9 +332,24 @@ export class AuthService implements OnModuleInit {
     const due =
       !previousLastUsedAt ||
       apiKey.lastUsedAt.getTime() - previousLastUsedAt.getTime() >= AuthService.STAT_FLUSH_INTERVAL_MS;
-    if (due) {
+    if (this.usageStatsPersistenceDisabled) {
       this.pendingUsage.delete(apiKey.id);
-      await this.apiKeyRepository.save(apiKey);
+    } else if (due) {
+      try {
+        await this.apiKeyRepository.save(apiKey);
+        this.pendingUsage.delete(apiKey.id);
+      } catch (error) {
+        if (this.isReadonlyDatabaseError(error)) {
+          this.usageStatsPersistenceDisabled = true;
+          this.pendingUsage.delete(apiKey.id);
+          this.logger.warn('Skipping API key usage-stat persistence because the database is read-only', {
+            keyId: apiKey.id,
+            action: 'api_key_usage_stats_readonly',
+          });
+        } else {
+          throw error;
+        }
+      }
     } else {
       this.pendingUsage.set(apiKey.id, pending);
     }
@@ -309,5 +422,23 @@ export class AuthService implements OnModuleInit {
     };
 
     return roleHierarchy[apiKey.role] >= roleHierarchy[requiredRole];
+  }
+
+  private normalizeAllowedSessions(role: ApiKeyRole, allowedSessions?: string[] | null): string[] | null {
+    if (role === ApiKeyRole.ADMIN) {
+      return null;
+    }
+
+    const sessions = (allowedSessions ?? []).filter(sessionId => sessionId.trim().length > 0);
+    return Array.from(new Set(sessions));
+  }
+
+  private isReadonlyDatabaseError(error: unknown): boolean {
+    if (!error || typeof error !== 'object') {
+      return false;
+    }
+
+    const maybeError = error as { code?: unknown; message?: unknown };
+    return maybeError.code === 'SQLITE_READONLY' || String(maybeError.message ?? '').includes('readonly database');
   }
 }
