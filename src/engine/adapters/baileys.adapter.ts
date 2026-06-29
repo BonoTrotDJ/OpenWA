@@ -32,7 +32,7 @@ import {
   Status,
   StatusResult,
   ChatSummary,
-  TextStatusOptions,
+  StatusPostOptions,
 } from '../interfaces/whatsapp-engine.interface';
 import { loadRemoteMediaBuffer } from '../../common/media/load-remote-media';
 import { EngineNotReadyError } from '../../common/errors/engine-not-ready.error';
@@ -43,9 +43,12 @@ import { BaileysAdapterConfig, BaileysLogger } from '../types/baileys.types';
 import { BaileysSessionStore } from './baileys-session-store';
 import {
   capInboundMedia,
+  coerceDeclaredSize,
   inboundMediaConcurrency,
   inboundMediaMaxBytes,
-  coerceDeclaredSize,
+  inboundMediaTimeoutMs,
+  isMediaDownloadEnabled,
+  withInboundDownloadTimeout,
 } from './inbound-media-cap';
 import { ConcurrencyLimiter } from './concurrency-limiter';
 
@@ -466,7 +469,10 @@ export class BaileysAdapter implements IWhatsAppEngine {
 
   async sendTextMessage(chatId: string, text: string): Promise<MessageResult> {
     this.ensureReady();
-    const sent = await this.sock!.sendMessage(chatId, { text });
+    const options = this.withEphemeral(chatId);
+    const sent = options
+      ? await this.sock!.sendMessage(chatId, { text }, options)
+      : await this.sock!.sendMessage(chatId, { text });
     if (sent) {
       void this.config.messageStore?.put(this.config.sessionId, sent).catch(err =>
         this.logger.warn('Failed to persist sent message to store', {
@@ -796,17 +802,44 @@ export class BaileysAdapter implements IWhatsAppEngine {
   getContactStatus(_contactId: string): Promise<Status[]> {
     return this.unsupported('getContactStatus');
   }
-  postTextStatus(_text: string, _options?: TextStatusOptions): Promise<StatusResult> {
-    return this.unsupported('postTextStatus');
+  postTextStatus(text: string, options: StatusPostOptions): Promise<StatusResult> {
+    return this.postStatus({ text }, options);
   }
-  postImageStatus(_media: MediaInput, _caption?: string): Promise<StatusResult> {
-    return this.unsupported('postImageStatus');
+  postImageStatus(media: MediaInput, options: StatusPostOptions): Promise<StatusResult> {
+    return this.postMediaStatus('image', media, options);
   }
-  postVideoStatus(_media: MediaInput, _caption?: string): Promise<StatusResult> {
-    return this.unsupported('postVideoStatus');
+  postVideoStatus(media: MediaInput, options: StatusPostOptions): Promise<StatusResult> {
+    return this.postMediaStatus('video', media, options);
   }
-  deleteStatus(_statusId: string): Promise<void> {
-    return this.unsupported('deleteStatus');
+  private async postMediaStatus(
+    kind: 'image' | 'video',
+    media: MediaInput,
+    options: StatusPostOptions,
+  ): Promise<StatusResult> {
+    this.ensureReady();
+    const { data, mimetype } = await this.resolveMediaBuffer(media);
+    const content: AnyMessageContent =
+      kind === 'image'
+        ? { image: data, caption: options.caption, mimetype }
+        : { video: data, caption: options.caption, mimetype };
+    return this.postStatus(content, options);
+  }
+  /**
+   * Best-effort status revoke. Unlike deleteMessage, status messages are NOT persisted, so the revoke
+   * key must be constructed from statusId alone (no messageStore lookup). The participant is the
+   * engine-dialect self JID (`<me>@s.whatsapp.net`). The revoke shape is empirically UNVERIFIED — the
+   * live spike only tested posting; if WhatsApp rejects it, fall back to EngineNotSupportedError.
+   */
+  async deleteStatus(statusId: string): Promise<void> {
+    this.ensureReady();
+    await this.sock!.sendMessage('status@broadcast', {
+      delete: {
+        remoteJid: 'status@broadcast',
+        fromMe: true,
+        id: statusId,
+        participant: this.sessionStore.toEngineJid(this.normalizedSelfJid()),
+      },
+    });
   }
   getCatalog(): Promise<Catalog | null> {
     return this.unsupported('getCatalog');
@@ -950,28 +983,39 @@ export class BaileysAdapter implements IWhatsAppEngine {
    * for under-cap media the concatenated buffer is byte-identical to the 'buffer' mode it replaces.
    */
   private async downloadInboundMediaCapped(msg: WAMessage, maxBytes: number): Promise<Buffer | null> {
-    const b = await this.loadLib();
-    const stream = (await b.downloadMediaMessage(
-      msg,
-      'stream',
-      {},
-      {
-        logger: createSilentLogger(),
-        reuploadRequest: this.sock!.updateMediaMessage,
-      },
-    )) as AsyncIterable<Buffer> & { destroy?: () => void };
+    // Hold the stream handle in the outer scope so the timeout can destroy it. A genuine
+    // download/read error still rejects (propagating to the caller's catch as before); only a
+    // wall-clock timeout or the byte-cap overflow resolves to null.
+    let stream: (AsyncIterable<Buffer> & { destroy?: () => void }) | undefined;
+    const download = (async (): Promise<Buffer | null> => {
+      const b = await this.loadLib();
+      stream = (await b.downloadMediaMessage(
+        msg,
+        'stream',
+        {},
+        {
+          logger: createSilentLogger(),
+          reuploadRequest: this.sock!.updateMediaMessage,
+        },
+      )) as AsyncIterable<Buffer> & { destroy?: () => void };
 
-    const chunks: Buffer[] = [];
-    let total = 0;
-    for await (const chunk of stream) {
-      total += chunk.length;
-      if (total > maxBytes) {
-        stream.destroy?.();
-        return null;
+      const chunks: Buffer[] = [];
+      let total = 0;
+      for await (const chunk of stream) {
+        total += chunk.length;
+        if (total > maxBytes) {
+          stream.destroy?.();
+          return null;
+        }
+        chunks.push(chunk);
       }
-      chunks.push(chunk);
-    }
-    return Buffer.concat(chunks);
+      return Buffer.concat(chunks);
+    })();
+
+    // A slow/trickling sender never trips the byte cap, so without a deadline it pins a concurrency
+    // slot (and, on Baileys, the whole inbound handler) indefinitely. On timeout, destroy the stream
+    // and treat it as no usable media (same null the cap-abort returns).
+    return withInboundDownloadTimeout(download, inboundMediaTimeoutMs(), () => stream?.destroy?.());
   }
 
   private async mapMessage(msg: WAMessage, contentType: string | undefined): Promise<IncomingMessage> {
@@ -1013,70 +1057,100 @@ export class BaileysAdapter implements IWhatsAppEngine {
       contentType === 'documentWithCaptionMessage' ||
       contentType === 'stickerMessage';
     if (isMediaType) {
-      // normalizeMessageContent unwraps documentWithCaptionMessage / viewOnceMessage / ephemeralMessage
-      // so we reach the inner media sub-message — needed BEFORE download for the declared-size pre-gate.
-      const normalizedContent = b.normalizeMessageContent(content) ?? content;
-      const subMessage =
-        normalizedContent.imageMessage ??
-        normalizedContent.videoMessage ??
-        normalizedContent.audioMessage ??
-        normalizedContent.documentMessage ??
-        normalizedContent.stickerMessage;
-      const mimetype = subMessage?.mimetype ?? '';
-      const filename = normalizedContent.documentMessage?.fileName ?? undefined;
-      const maxBytes = inboundMediaMaxBytes();
-      const declared = coerceDeclaredSize(subMessage?.fileLength);
-
-      if (declared > maxBytes) {
-        // Pre-download gate: an honest over-cap sender's media is never decrypted into heap at all
-        // (Baileys integrity-checks content against the declared size, so this is a robust bound).
-        media = { mimetype, filename, omitted: true, sizeBytes: declared };
-        this.logger.warn('Inbound media declared size exceeds MEDIA_DOWNLOAD_MAX_BYTES; skipped download', {
-          msgId: msg.key.id,
-          sizeBytes: declared,
-        });
+      if (!isMediaDownloadEnabled()) {
+        // Emit the omitted marker so the media field is present (webhook/n8n/dashboard contract).
+        // mimetype is available pre-download from the message content.
+        const normalizedContent = b.normalizeMessageContent(content) ?? content;
+        const subMessage =
+          normalizedContent.imageMessage ??
+          normalizedContent.videoMessage ??
+          normalizedContent.audioMessage ??
+          normalizedContent.documentMessage ??
+          normalizedContent.stickerMessage;
+        media = {
+          mimetype: subMessage?.mimetype ?? '',
+          filename: normalizedContent.documentMessage?.fileName ?? undefined,
+          omitted: true,
+          sizeBytes: coerceDeclaredSize(subMessage?.fileLength),
+        };
       } else {
-        try {
-          // Stream-download with a running-total abort so a sender who understates fileLength still
-          // can't materialise an over-cap blob. For under-cap media this yields the identical buffer.
-          const buf = await this.downloadInboundMediaCapped(msg, maxBytes);
-          if (buf === null) {
-            media = { mimetype, filename, omitted: true, sizeBytes: maxBytes };
-            this.logger.warn('Inbound media exceeded MEDIA_DOWNLOAD_MAX_BYTES mid-download; aborted', {
+        // normalizeMessageContent unwraps documentWithCaptionMessage / viewOnceMessage / ephemeralMessage
+        // so we reach the inner media sub-message — needed BEFORE download for the declared-size pre-gate.
+        const normalizedContent = b.normalizeMessageContent(content) ?? content;
+        const subMessage =
+          normalizedContent.imageMessage ??
+          normalizedContent.videoMessage ??
+          normalizedContent.audioMessage ??
+          normalizedContent.documentMessage ??
+          normalizedContent.stickerMessage;
+        const mimetype = subMessage?.mimetype ?? '';
+        const filename = normalizedContent.documentMessage?.fileName ?? undefined;
+        const maxBytes = inboundMediaMaxBytes();
+        const declared = coerceDeclaredSize(subMessage?.fileLength);
+
+        if (declared > maxBytes) {
+          // Pre-download gate: an honest over-cap sender's media is never decrypted into heap at all
+          // (Baileys integrity-checks content against the declared size, so this is a robust bound).
+          media = { mimetype, filename, omitted: true, sizeBytes: declared };
+          this.logger.warn('Inbound media declared size exceeds MEDIA_DOWNLOAD_MAX_BYTES; skipped download', {
+            msgId: msg.key.id,
+            sizeBytes: declared,
+          });
+        } else {
+          try {
+            // Stream-download with a running-total abort so a sender who understates fileLength still
+            // can't materialise an over-cap blob. For under-cap media this yields the identical buffer.
+            const buf = await this.downloadInboundMediaCapped(msg, maxBytes);
+            if (buf === null) {
+              media = { mimetype, filename, omitted: true, sizeBytes: maxBytes };
+              this.logger.warn(
+                'Inbound media download aborted (over MEDIA_DOWNLOAD_MAX_BYTES or past MEDIA_DOWNLOAD_TIMEOUT_MS); emitting omitted marker',
+                { msgId: msg.key.id },
+              );
+            } else {
+              // capInboundMedia is the last line (lazy base64, never persist/webhook/broadcast an over-cap
+              // blob); the real heap bound is the pre-gate + streaming abort + concurrency limiter.
+              media = capInboundMedia({
+                mimetype,
+                filename,
+                sizeBytes: buf.byteLength,
+                toBase64: () => buf.toString('base64'),
+              });
+            }
+          } catch (err) {
+            this.logger.debug('Failed to download inbound media; emitting message without media', {
+              error: err instanceof Error ? err.message : String(err),
               msgId: msg.key.id,
             });
-          } else {
-            // capInboundMedia is the last line (lazy base64, never persist/webhook/broadcast an over-cap
-            // blob); the real heap bound is the pre-gate + streaming abort + concurrency limiter.
-            media = capInboundMedia({
-              mimetype,
-              filename,
-              sizeBytes: buf.byteLength,
-              toBase64: () => buf.toString('base64'),
-            });
           }
-        } catch (err) {
-          this.logger.debug('Failed to download inbound media; emitting message without media', {
-            error: err instanceof Error ? err.message : String(err),
-            msgId: msg.key.id,
-          });
         }
       }
     }
 
-    // --- quoted message ---
+    // --- quoted message + disappearing-messages timer ---
     let quotedMessage: IncomingMessage['quotedMessage'];
+    // Read context off the NORMALIZED content: a live disappearing message arrives wrapped in
+    // `ephemeralMessage` (also viewOnce / documentWithCaption), whose inner content carries the
+    // contextInfo. The raw wrapper exposes none at top level, so both the quote and the timer
+    // (`contextInfo.expiration`) would be missed if we read the raw content here.
+    const normalizedForContext = b.normalizeMessageContent(content) ?? content;
     const subForContext =
-      content.extendedTextMessage ??
-      content.imageMessage ??
-      content.videoMessage ??
-      content.audioMessage ??
-      content.documentMessage ??
-      content.stickerMessage ??
-      content.locationMessage;
+      normalizedForContext.extendedTextMessage ??
+      normalizedForContext.imageMessage ??
+      normalizedForContext.videoMessage ??
+      normalizedForContext.audioMessage ??
+      normalizedForContext.documentMessage ??
+      normalizedForContext.stickerMessage ??
+      normalizedForContext.locationMessage;
     const contextInfo = (
       subForContext as
-        | { contextInfo?: { stanzaId?: string | null; quotedMessage?: Record<string, unknown> | null } }
+        | {
+            contextInfo?: {
+              stanzaId?: string | null;
+              quotedMessage?: Record<string, unknown> | null;
+              expiration?: number | null;
+            };
+          }
         | undefined
     )?.contextInfo;
     if (contextInfo?.quotedMessage && contextInfo.stanzaId) {
@@ -1112,6 +1186,7 @@ export class BaileysAdapter implements IWhatsAppEngine {
         media,
         location,
         quotedMessage,
+        ephemeralDuration: contextInfo?.expiration ?? undefined,
       },
       jid => this.sessionStore.toNeutralJid(jid),
     );
@@ -1265,14 +1340,34 @@ export class BaileysAdapter implements IWhatsAppEngine {
     ].join('\n');
   }
 
+  /**
+   * Fold the chat's known disappearing-messages timer into Baileys' send options so outbound messages
+   * honor the chat's ephemeral setting (#473). Returns `options` unchanged when no positive timer is
+   * cached: omitting `ephemeralExpiration` reproduces today's behavior (Baileys' send guard is truthy),
+   * so an unknown / boot-window / stale-empty cache never forces a message to disappear. Returning
+   * `undefined` keeps the send a 2-arg call, identical to before. React/delete/status do not route
+   * through here, so they are excluded by construction (reactions are NOT excluded by Baileys' guard).
+   */
+  private withEphemeral(
+    chatId: string,
+    options?: MiscMessageGenerationOptions,
+  ): MiscMessageGenerationOptions | undefined {
+    const ephemeralExpiration = this.sessionStore.getEphemeralExpiration(chatId);
+    if (ephemeralExpiration === undefined) {
+      return options;
+    }
+    return { ...options, ephemeralExpiration };
+  }
+
   /** Send a Baileys content object and shape the result like the other sends. */
   private async sendContent(
     chatId: string,
     content: AnyMessageContent,
     options?: MiscMessageGenerationOptions,
   ): Promise<MessageResult> {
-    const sent = options
-      ? await this.sock!.sendMessage(chatId, content, options)
+    const merged = this.withEphemeral(chatId, options);
+    const sent = merged
+      ? await this.sock!.sendMessage(chatId, content, merged)
       : await this.sock!.sendMessage(chatId, content);
     if (sent) {
       void this.config.messageStore?.put(this.config.sessionId, sent).catch(err =>
@@ -1291,6 +1386,33 @@ export class BaileysAdapter implements IWhatsAppEngine {
       throw new MessageNotFoundError(messageId);
     }
     return found;
+  }
+
+  /**
+   * Post a status (story) to `status@broadcast` with a denormalized `statusJidList` (the allow-list of
+   * neutral recipients folded back to the engine dialect). Image/video variants route through here too.
+   * The outbound status echo is NOT persisted — status isn't a chat message (the inbound filter in
+   * handleMessagesUpsert already skips `type:'append'` echoes).
+   */
+  private async postStatus(content: AnyMessageContent, options: StatusPostOptions): Promise<StatusResult> {
+    this.ensureReady();
+    const statusJidList = options.recipients.map(r => this.sessionStore.toEngineJid(r));
+    const sent = await this.sock!.sendMessage('status@broadcast', content, {
+      statusJidList,
+      backgroundColor: options.backgroundColor,
+      font: options.font,
+    });
+    return this.toStatusResult(sent);
+  }
+
+  /** Shape a Baileys send result into a StatusResult; expiresAt is timestamp + 24h (WhatsApp status TTL). */
+  private toStatusResult(sent: WAMessage | undefined): StatusResult {
+    const ts = sent?.messageTimestamp ? new Date(this.toUnixSeconds(sent.messageTimestamp) * 1000) : new Date();
+    return {
+      statusId: sent?.key?.id ?? '',
+      timestamp: ts,
+      expiresAt: new Date(ts.getTime() + 24 * 3_600_000),
+    };
   }
 
   private unsupported(method: string): Promise<any> {

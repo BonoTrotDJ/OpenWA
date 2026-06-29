@@ -150,6 +150,27 @@ describe('BulkMessageService.processBatch', () => {
     );
   });
 
+  it('strips base64 media payloads from the stored batch once it completes (footprint)', async () => {
+    const batch = makeBatch(1);
+    batch.messages = [
+      {
+        chatId: 'c0@c.us',
+        type: 'image',
+        content: { image: { base64: 'QkFTRTY0SU1BR0U=', mimetype: 'image/png', filename: 'p.png' } },
+      },
+    ];
+    repo.findOne.mockResolvedValue(batch);
+
+    await runProcessBatch();
+
+    // A completed batch is terminal (never resumed), so the persisted message_batches.messages must not
+    // retain the (often multi-MB) base64 — only the descriptive fields are kept.
+    const savedBatch = (repo.save.mock.calls as [MessageBatch][]).at(-1)![0];
+    const img = (savedBatch.messages[0].content as { image?: { base64?: unknown; mimetype?: string } }).image;
+    expect(img?.base64).toBeUndefined();
+    expect(img?.mimetype).toBe('image/png');
+  });
+
   it('stops sending when the batch is cancelled in the DB by another instance/restart', async () => {
     // First load is the running batch; the cadence re-read reports a CANCELLED status.
     repo.findOne.mockResolvedValueOnce(makeBatch(3)).mockResolvedValue({ status: BatchStatus.CANCELLED });
@@ -198,12 +219,13 @@ describe('BulkMessageService.processBatch', () => {
 
 describe('BulkMessageService.createBatch base64 media cap', () => {
   let service: BulkMessageService;
-  let repo: { findOne: jest.Mock; save: jest.Mock };
+  let repo: { findOne: jest.Mock; save: jest.Mock; create: jest.Mock };
 
   beforeEach(async () => {
     repo = {
       findOne: jest.fn().mockResolvedValue(undefined),
       save: jest.fn().mockImplementation(b => Promise.resolve(b)),
+      create: jest.fn().mockImplementation((b: MessageBatch) => b),
     };
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -234,5 +256,25 @@ describe('BulkMessageService.createBatch base64 media cap', () => {
     } finally {
       delete process.env.MEDIA_DOWNLOAD_MAX_BYTES;
     }
+  });
+
+  it('scopes the batchId uniqueness check to the session (no cross-session collision/oracle)', async () => {
+    // Simulate a DB where batchId 'dup' exists only under session 's1'.
+    repo.findOne.mockImplementation((opts: { where: { batchId?: string; sessionId?: string } }) => {
+      const w = opts.where;
+      const existsForS1 = w.batchId === 'dup' && (w.sessionId === undefined || w.sessionId === 's1');
+      return Promise.resolve(existsForS1 ? { id: 'b1', batchId: 'dup', sessionId: 's1' } : undefined);
+    });
+
+    // A different session reusing the same batchId must succeed — the check is (batchId, sessionId)-scoped,
+    // so it neither collides with another tenant's namespace nor leaks that the id is in use elsewhere.
+    await expect(
+      service.createBatch('s2', {
+        messages: [{ chatId: 'c0@c.us', type: 'text', content: { text: { body: 'hi' } } }],
+        batchId: 'dup',
+      } as unknown as SendBulkMessageDto),
+    ).resolves.toBeDefined();
+
+    expect(repo.findOne).toHaveBeenCalledWith({ where: { batchId: 'dup', sessionId: 's2' } });
   });
 });

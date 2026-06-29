@@ -6,15 +6,18 @@ import {
   OnModuleDestroy,
   OnModuleInit,
   OnApplicationBootstrap,
+  Optional,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { InjectRepository, InjectDataSource } from '@nestjs/typeorm';
 import { Repository, In, Not, IsNull, DataSource, FindManyOptions } from 'typeorm';
 import { QueryDeepPartialEntity } from 'typeorm/query-builder/QueryPartialEntity';
 import { Session, SessionStatus } from './entities/session.entity';
 import { Message, MessageDirection, MessageStatus } from '../message/entities/message.entity';
+import { MessageBatch } from '../message/entities/message-batch.entity';
 import { CreateSessionDto } from './dto';
 import { EngineFactory } from '../../engine/engine.factory';
-import { paginate, ListOptions } from '../../common/utils/paginate';
+import { paginate, ListOptions, resolveListWindow } from '../../common/utils/paginate';
 import { isUniqueConstraintError } from '../../common/utils/unique-constraint.util';
 import {
   IWhatsAppEngine,
@@ -82,6 +85,12 @@ export function clampReconnectDelay(rawDelay: number, baseDelay: number): number
   return clampNumber(Number.isFinite(rawDelay) ? rawDelay : baseDelay, 0, RECONNECT_DELAY_CAP_MS);
 }
 
+export function resolveMaxConcurrentSessions(configService?: Pick<ConfigService, 'get'>): number | null {
+  const configured = configService?.get<number>('sessions.maxConcurrent', 0) ?? 0;
+  if (!Number.isFinite(configured) || configured <= 0) return null;
+  return Math.floor(configured);
+}
+
 @Injectable()
 export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicationBootstrap {
   private readonly logger = createLogger('SessionService');
@@ -133,6 +142,8 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
     private readonly eventsGateway: EventsGateway,
     private readonly webhookService: WebhookService,
     private readonly hookManager: HookManager,
+    @Optional()
+    private readonly configService?: ConfigService,
   ) {}
 
   /**
@@ -284,10 +295,11 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
     return saved;
   }
 
-  async findAll(allowedSessions?: string[] | null): Promise<Session[]> {
+  async findAll(allowedSessions?: string[] | null, opts: ListOptions = {}): Promise<Session[]> {
     // A session-restricted key only lists its own sessions; `null` means unrestricted
     // (admin/default), while an explicit empty array means "no sessions" and must fail closed.
-    const options: FindManyOptions<Session> = { order: { createdAt: 'DESC' } };
+    const { limit, offset } = resolveListWindow(opts.limit, opts.offset);
+    const options: FindManyOptions<Session> = { order: { createdAt: 'DESC' }, take: limit, skip: offset };
     if (allowedSessions === null || allowedSessions === undefined) {
       const sessions = await this.sessionRepository.find(options);
       return sessions.map(session => this.attachLastError(session));
@@ -363,7 +375,12 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
       );
 
       // DB removal is NOT best-effort: a genuine failure must surface (500) rather than be swallowed.
+      // messages and message_batches carry a sessionId but have no FK cascade to sessions (unlike
+      // webhooks/templates/baileys_stored_messages), so remove them explicitly in the same transaction
+      // — otherwise deleting a session leaves its full history orphaned forever.
       await this.dataSource.transaction(async manager => {
+        await manager.delete(Message, { sessionId: id });
+        await manager.delete(MessageBatch, { sessionId: id });
         await manager.remove(session);
       });
       this.logger.log(`Session deleted: ${session.name}`, {
@@ -374,6 +391,9 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
       // Always clear the teardown mark so a later recreate/start with this id isn't suppressed.
       this.stoppingSessions.delete(id);
       this.lastDispatchedStatus.delete(id);
+      // Drop the FAILED-reason entry too: it's keyed by a now-deleted UUID that can never be read
+      // again, so leaving it would grow the map without bound across create/fail/delete churn.
+      this.sessionErrors.delete(id);
     }
   }
 
@@ -389,6 +409,16 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
     }
     if (this.initializingSessions.has(id)) {
       throw new BadRequestException('Session is already starting');
+    }
+    const maxConcurrentSessions = resolveMaxConcurrentSessions(this.configService);
+    if (maxConcurrentSessions !== null) {
+      // Count each session once. A session mid-initialization is transiently in BOTH `engines` (set at
+      // the start of initializeEngine) and `initializingSessions` (until start()'s finally), so summing
+      // the two sizes would double-count it and falsely reject new starts at ~half the configured cap.
+      const activeCount = new Set<string>([...this.engines.keys(), ...this.initializingSessions]).size;
+      if (activeCount >= maxConcurrentSessions) {
+        throw new BadRequestException(`Maximum concurrent sessions reached (${maxConcurrentSessions})`);
+      }
     }
     this.initializingSessions.add(id);
 
@@ -416,7 +446,9 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
       // A stop()/delete() may have landed while we awaited engine.initialize() — if so, tear down the
       // engine we just registered so the session isn't resurrected to READY (mirrors the post-init
       // guard in executeReconnect; initialize()'s callbacks can also fire async after this returns).
-      if (this.stoppingSessions.has(id)) {
+      // delete() clears its teardown mark before this slow init resolves, so re-check the session row
+      // exists, not just the mark; the findOne below then surfaces a deleted session as NotFound.
+      if (await this.isSessionRetired(id)) {
         const resurrected = this.engines.get(id);
         if (resurrected) {
           await this.teardownEngineSafely(id, resurrected, e => e.destroy(), 'destroy');
@@ -605,6 +637,21 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
         // Status/Story posts arrive via the inbound path for some engines; don't persist or webhook them.
         // Mirrors the isStatusBroadcast guard in onMessageCreate below.
         if (message.isStatusBroadcast) {
+          return;
+        }
+        // Ephemeral/disappearing messages: skip persist + dispatch when the operator opted out.
+        // A message is ephemeral when its chat has a disappearing-messages timer (ephemeralDuration > 0).
+        if (
+          process.env.STORE_EPHEMERAL_MESSAGES === 'false' &&
+          message.ephemeralDuration &&
+          message.ephemeralDuration > 0
+        ) {
+          this.logger.debug('Skipping ephemeral message', {
+            sessionId: id,
+            messageId: message.id,
+            chatId: message.chatId,
+            ephemeralDuration: message.ephemeralDuration,
+          });
           return;
         }
         this.logger.debug(`Message received from ${message.from}`, {
@@ -1021,6 +1068,20 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
     }, delay);
   }
 
+  /**
+   * True once a session must stay down: it is explicitly marked tearing-down, or it was deleted
+   * outright while a slow engine.initialize() was in flight. delete() clears its `stoppingSessions`
+   * mark in its finally (ms) and removes the session row well before a Chromium launch resolves, so
+   * the mark alone can't catch a delete that raced a (re)connect — the session row is the source of
+   * truth a post-init guard must re-check before keeping the engine it just created.
+   */
+  private async isSessionRetired(id: string): Promise<boolean> {
+    if (this.stoppingSessions.has(id)) {
+      return true;
+    }
+    return (await this.sessionRepository.findOne({ where: { id } })) == null;
+  }
+
   private async executeReconnect(id: string, session: Session, state: ReconnectState): Promise<void> {
     // The session may have been stopped/deleted before this fired — don't resurrect it.
     if (this.stoppingSessions.has(id)) {
@@ -1040,9 +1101,11 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
       // Re-initialize
       await this.initializeEngine(id, session);
 
-      // A stop()/delete() may have run while we awaited init — if so, tear down the engine we
-      // just registered so it isn't orphaned (the session is meant to be down).
-      if (this.stoppingSessions.has(id)) {
+      // A stop()/delete() may have run while we awaited init — if so, tear down the engine we just
+      // registered so it isn't orphaned (the session is meant to be down). delete() clears its
+      // teardown mark before this slow init resolves, so re-check the session row exists, not just
+      // the mark — otherwise a delete that raced the reconnect leaks a live Chromium/socket.
+      if (await this.isSessionRetired(id)) {
         const resurrected = this.engines.get(id);
         if (resurrected) {
           await this.teardownEngineSafely(id, resurrected, e => e.destroy(), 'destroy');
@@ -1306,17 +1369,31 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
     // Scope to the caller's allowedSessions so a session-restricted key cannot enumerate the count /
     // status distribution of sessions it has no rights to (matches the scoped GET /sessions route).
     const scope = allowedSessions && allowedSessions.length > 0 ? allowedSessions : null;
-    const sessions = await this.findAll(scope);
-    const byStatus: Record<string, number> = {};
+    // Aggregate status counts in the database instead of loading every row. findAll() is bounded by
+    // DEFAULT_LIST_LIMIT for the HTTP routes, so reusing it here would silently undercount `total` and
+    // `byStatus` on deployments with more sessions than that cap. A grouped COUNT is correct at any
+    // scale and cheaper (no entity hydration).
+    const qb = this.sessionRepository
+      .createQueryBuilder('session')
+      .select('session.status', 'status')
+      .addSelect('COUNT(session.id)', 'count');
+    if (scope) {
+      qb.where('session.id IN (:...scope)', { scope });
+    }
+    const rows = await qb.groupBy('session.status').getRawMany<{ status: string; count: string }>();
 
-    for (const session of sessions) {
-      byStatus[session.status] = (byStatus[session.status] || 0) + 1;
+    const byStatus: Record<string, number> = {};
+    let total = 0;
+    for (const row of rows) {
+      const count = Number(row.count) || 0;
+      byStatus[row.status] = count;
+      total += count;
     }
 
     const memory = process.memoryUsage();
 
     return {
-      total: sessions.length,
+      total,
       // engines is keyed by session id; a scoped key sees only its own running engines, not the global count.
       active: scope ? [...this.engines.keys()].filter(id => scope.includes(id)).length : this.engines.size,
       ready: byStatus[SessionStatus.READY] || 0,

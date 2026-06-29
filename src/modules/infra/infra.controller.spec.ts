@@ -457,6 +457,31 @@ describe('InfraController.importData round-trips export-data (no silent message/
     expect((await ds.getRepository(Message).findOneByOrFail({ id: 'm1' })).body).toBe('keep me');
     expect(await ds.getRepository(Session).findOneBy({ id: 's2' })).toBeNull();
   });
+
+  it('refuses an empty/garbage backup — does not wipe existing data (#488 review must-fix)', async () => {
+    await seedSession('s1');
+    await ds.getRepository(Message).save(
+      ds.getRepository(Message).create({
+        id: 'm1',
+        sessionId: 's1',
+        chatId: 'c1',
+        from: 'a',
+        to: 'b',
+        body: 'keep me',
+        type: 'text',
+        direction: MessageDirection.INCOMING,
+        status: MessageStatus.DELIVERED,
+      }),
+    );
+
+    // A wrong/empty file (no rows to restore) must NOT commit the all-rows DELETE and report success.
+    const res = await controller.importData({ tables: {} });
+
+    expect(res.imported).toBe(false);
+    expect(res.warnings.length).toBeGreaterThan(0);
+    expect(await ds.getRepository(Session).count()).toBe(1);
+    expect(await ds.getRepository(Message).count()).toBe(1);
+  });
 });
 
 describe('InfraController.import/export preserves every data-DB table', () => {
@@ -613,6 +638,14 @@ describe('InfraController.getConfig (#226)', () => {
 });
 
 describe('InfraController.getStatus engine (F7 — reads the real engine.puppeteer.* keys)', () => {
+  // Pin the WA-Web version so getStatus does not fire the wa-version registry fetch (no network in tests).
+  const savedWebVer = process.env.WWEBJS_WEB_VERSION;
+  beforeAll(() => (process.env.WWEBJS_WEB_VERSION = 'off'));
+  afterAll(() => {
+    if (savedWebVer === undefined) delete process.env.WWEBJS_WEB_VERSION;
+    else process.env.WWEBJS_WEB_VERSION = savedWebVer;
+  });
+
   it('reports the saved headless/browserArgs instead of stale defaults from non-existent flat keys', async () => {
     const map: Record<string, unknown> = {
       'engine.type': 'whatsapp-web.js',
@@ -627,11 +660,11 @@ describe('InfraController.getStatus engine (F7 — reads the real engine.puppete
       config as never,
       ds as never,
       ds as never,
-      {} as never,
-      {} as never,
+      {} as never, // engineFactory
+      { isDockerAvailable: () => false } as never, // dockerService — no Docker in unit tests
       cache as never,
-      {} as never,
-      {} as never,
+      { isS3Available: () => false, refreshS3Availability: () => Promise.resolve(false) } as never, // storageService
+      {} as never, // shutdownService
     );
 
     const status = await controller.getStatus();
@@ -642,6 +675,14 @@ describe('InfraController.getStatus engine (F7 — reads the real engine.puppete
 });
 
 describe('InfraController.getStatus storage (reads the real storage.localPath key)', () => {
+  // Pin the WA-Web version so getStatus does not fire the wa-version registry fetch (no network in tests).
+  const savedWebVer = process.env.WWEBJS_WEB_VERSION;
+  beforeAll(() => (process.env.WWEBJS_WEB_VERSION = 'off'));
+  afterAll(() => {
+    if (savedWebVer === undefined) delete process.env.WWEBJS_WEB_VERSION;
+    else process.env.WWEBJS_WEB_VERSION = savedWebVer;
+  });
+
   const buildController = (map: Record<string, unknown>) => {
     const config = { get: (key: string, def?: unknown) => (key in map ? map[key] : def) };
     const cache = { isAvailable: () => Promise.resolve(false) };
@@ -650,11 +691,11 @@ describe('InfraController.getStatus storage (reads the real storage.localPath ke
       config as never,
       ds as never,
       ds as never,
-      {} as never,
-      {} as never,
+      {} as never, // engineFactory
+      { isDockerAvailable: () => false } as never, // dockerService — no Docker in unit tests
       cache as never,
-      {} as never,
-      {} as never,
+      { isS3Available: () => false, refreshS3Availability: () => Promise.resolve(false) } as never, // storageService
+      {} as never, // shutdownService
     );
   };
 
