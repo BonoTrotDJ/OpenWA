@@ -12,6 +12,8 @@ import { ConfigService } from '@nestjs/config';
 import { InjectRepository, InjectDataSource } from '@nestjs/typeorm';
 import { Repository, In, Not, IsNull, DataSource, FindManyOptions } from 'typeorm';
 import { QueryDeepPartialEntity } from 'typeorm/query-builder/QueryPartialEntity';
+import * as fs from 'fs';
+import * as path from 'path';
 import { Session, SessionStatus } from './entities/session.entity';
 import { Message, MessageDirection, MessageStatus } from '../message/entities/message.entity';
 import { MessageBatch } from '../message/entities/message-batch.entity';
@@ -52,6 +54,8 @@ const RECONNECT_BASE_DELAY_MIN_MS = 1000;
 const RECONNECT_BASE_DELAY_MAX_MS = 300_000;
 const RECONNECT_MAX_ATTEMPTS_CAP = 20;
 const RECONNECT_DELAY_CAP_MS = 3_600_000;
+const STUCK_SESSION_WATCHDOG_INTERVAL_MS = 60_000;
+const STALE_WWEBJS_ARTIFACTS = ['Default/LOCK', 'DevToolsActivePort', 'SingletonLock', 'SingletonCookie', 'SingletonSocket'];
 /**
  * Delay before retrying an ack UPDATE that matched 0 rows. A fast delivered/read ack can arrive before
  * the send's 2nd save (which writes waMessageId) has committed, so the first UPDATE finds no row. One
@@ -130,6 +134,9 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
   // so two concurrent reaction events on the same message don't clobber each other (both read the
   // same snapshot, both full-row save, last writer wins). Entries are deleted once their chain drains.
   private reactionChains: Map<string, Promise<void>> = new Map();
+  // Prevent overlapping auto-recovery runs for the same session.
+  private recoveringSessions: Set<string> = new Set();
+  private stuckSessionWatchdog: ReturnType<typeof setInterval> | null = null;
 
   constructor(
     @InjectRepository(Session, 'data')
@@ -172,15 +179,20 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
   }
 
   async onApplicationBootstrap(): Promise<void> {
+    this.startStuckSessionWatchdog();
     if (process.env.AUTO_START_SESSIONS !== 'true') return;
 
     const sessions = await this.sessionRepository.find({
-      where: { phone: Not(IsNull()), status: SessionStatus.DISCONNECTED },
+      where: [
+        { phone: Not(IsNull()), status: SessionStatus.DISCONNECTED },
+        { phone: Not(IsNull()), status: SessionStatus.FAILED },
+      ],
+      order: { createdAt: 'ASC' },
     });
 
     if (sessions.length === 0) return;
 
-    this.logger.log(`Auto-starting ${sessions.length} previously authenticated session(s)`, {
+    this.logger.log(`Auto-recovering ${sessions.length} previously authenticated session(s)`, {
       action: 'auto_start',
       count: sessions.length,
     });
@@ -188,19 +200,22 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
     for (let i = 0; i < sessions.length; i++) {
       const session = sessions[i];
       try {
-        await this.start(session.id);
-        this.logger.log(`Auto-started session: ${session.name}`, {
+        if (session.status === SessionStatus.FAILED) {
+          await this.recoverFailedAuthenticatedSession(session, 'bootstrap');
+        } else {
+          await this.start(session.id);
+        }
+        this.logger.log(`Auto-recovered session: ${session.name}`, {
           sessionId: session.id,
           action: 'auto_start_success',
         });
       } catch (error: unknown) {
         const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-        this.logger.error(`Auto-start failed for session: ${session.name}`, errorMessage, {
+        this.logger.error(`Auto-recovery failed for session: ${session.name}`, errorMessage, {
           sessionId: session.id,
           action: 'auto_start_failed',
         });
       }
-      // Throttle between sequential Chromium launches; no need to wait after the last one.
       if (i < sessions.length - 1) {
         await this.delay(2000);
       }
@@ -208,6 +223,10 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
   }
 
   async onModuleDestroy(): Promise<void> {
+    if (this.stuckSessionWatchdog) {
+      clearInterval(this.stuckSessionWatchdog);
+      this.stuckSessionWatchdog = null;
+    }
     // Stop reconnect timers FIRST so nothing reschedules mid-teardown, and so this always runs even
     // if an engine.destroy() below hangs or throws.
     for (const [, state] of this.reconnectStates) {
@@ -1131,6 +1150,66 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
       state.timer = null;
     }
     this.reconnectStates.delete(id);
+  }
+
+  private startStuckSessionWatchdog(): void {
+    if (this.stuckSessionWatchdog) {
+      return;
+    }
+    this.stuckSessionWatchdog = setInterval(() => {
+      void this.runStuckSessionWatchdog();
+    }, STUCK_SESSION_WATCHDOG_INTERVAL_MS);
+    this.stuckSessionWatchdog.unref?.();
+  }
+
+  private async runStuckSessionWatchdog(): Promise<void> {
+    const sessions = await this.sessionRepository.find({
+      where: { status: SessionStatus.FAILED, phone: Not(IsNull()) },
+      order: { updatedAt: 'ASC' },
+    });
+
+    for (const session of sessions) {
+      if (this.recoveringSessions.has(session.id)) continue;
+      if (this.initializingSessions.has(session.id)) continue;
+      if (this.stoppingSessions.has(session.id)) continue;
+      try {
+        await this.recoverFailedAuthenticatedSession(session, 'watchdog');
+      } catch (error: unknown) {
+        const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+        this.logger.error(`Watchdog recovery failed for session: ${session.name}`, errorMessage, {
+          sessionId: session.id,
+          action: 'watchdog_recovery_failed',
+        });
+      }
+    }
+  }
+
+  private async recoverFailedAuthenticatedSession(session: Session, source: 'bootstrap' | 'watchdog'): Promise<void> {
+    if (this.recoveringSessions.has(session.id)) {
+      return;
+    }
+    this.recoveringSessions.add(session.id);
+
+    try {
+      this.logger.warn(`Recovering failed authenticated session: ${session.name}`, {
+        sessionId: session.id,
+        action: 'auto_recover_start',
+        source,
+      });
+
+      await this.forceKill(session.id);
+      await this.clearStaleSessionArtifacts(session.name);
+      await this.start(session.id);
+    } finally {
+      this.recoveringSessions.delete(session.id);
+    }
+  }
+
+  private async clearStaleSessionArtifacts(sessionName: string): Promise<void> {
+    const sessionDir = path.join(path.resolve(process.env.SESSION_DATA_PATH || '/app/data/sessions'), `session-${sessionName}`);
+    await Promise.allSettled(
+      STALE_WWEBJS_ARTIFACTS.map(relativePath => fs.promises.rm(path.join(sessionDir, relativePath), { force: true })),
+    );
   }
 
   async stop(id: string): Promise<Session> {

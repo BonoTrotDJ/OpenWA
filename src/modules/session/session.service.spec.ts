@@ -3,6 +3,7 @@ import { getRepositoryToken, getDataSourceToken } from '@nestjs/typeorm';
 import { Repository, DataSource, In } from 'typeorm';
 import { NotFoundException, ConflictException, BadRequestException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import * as fs from 'fs';
 import { SessionService, ACK_RECONCILE_DELAY_MS } from './session.service';
 import { Session, SessionStatus } from './entities/session.entity';
 import { Message, MessageStatus } from '../message/entities/message.entity';
@@ -2000,8 +2001,14 @@ describe('SessionService', () => {
   // ── onApplicationBootstrap (auto-start) ───────────────────────────
   describe('onApplicationBootstrap', () => {
     const originalFlag = process.env.AUTO_START_SESSIONS;
+    let rmSpy: jest.SpiedFunction<typeof fs.promises.rm>;
+
+    beforeEach(() => {
+      rmSpy = jest.spyOn(fs.promises, 'rm').mockResolvedValue(undefined);
+    });
 
     afterEach(() => {
+      rmSpy.mockRestore();
       if (originalFlag === undefined) delete process.env.AUTO_START_SESSIONS;
       else process.env.AUTO_START_SESSIONS = originalFlag;
     });
@@ -2029,8 +2036,8 @@ describe('SessionService', () => {
     it('auto-starts every previously-authenticated session', async () => {
       process.env.AUTO_START_SESSIONS = 'true';
       (repository.find as jest.Mock).mockResolvedValue([
-        { id: 'a', name: 'A' },
-        { id: 'b', name: 'B' },
+        { id: 'a', name: 'A', status: SessionStatus.DISCONNECTED },
+        { id: 'b', name: 'B', status: SessionStatus.DISCONNECTED },
       ]);
       jest.spyOn(service as unknown as { delay: () => Promise<void> }, 'delay').mockResolvedValue(undefined);
       const startSpy = jest.spyOn(service, 'start').mockResolvedValue(undefined as never);
@@ -2045,8 +2052,8 @@ describe('SessionService', () => {
     it('keeps starting the remaining sessions when one fails', async () => {
       process.env.AUTO_START_SESSIONS = 'true';
       (repository.find as jest.Mock).mockResolvedValue([
-        { id: 'a', name: 'A' },
-        { id: 'b', name: 'B' },
+        { id: 'a', name: 'A', status: SessionStatus.DISCONNECTED },
+        { id: 'b', name: 'B', status: SessionStatus.DISCONNECTED },
       ]);
       jest.spyOn(service as unknown as { delay: () => Promise<void> }, 'delay').mockResolvedValue(undefined);
       const startSpy = jest
@@ -2057,6 +2064,89 @@ describe('SessionService', () => {
       await service.onApplicationBootstrap();
 
       expect(startSpy).toHaveBeenCalledTimes(2);
+    });
+
+    it('force-recovers previously-authenticated failed sessions on bootstrap', async () => {
+      process.env.AUTO_START_SESSIONS = 'true';
+      (repository.find as jest.Mock).mockResolvedValue([
+        createMockSession({
+          id: 'a',
+          name: 'A',
+          phone: '393711111111',
+          status: SessionStatus.FAILED,
+        }),
+      ]);
+      jest.spyOn(service as unknown as { delay: () => Promise<void> }, 'delay').mockResolvedValue(undefined);
+      const forceKillSpy = jest.spyOn(service, 'forceKill').mockResolvedValue(undefined as never);
+      const startSpy = jest.spyOn(service, 'start').mockResolvedValue(undefined as never);
+
+      await service.onApplicationBootstrap();
+
+      expect(forceKillSpy).toHaveBeenCalledWith('a');
+      expect(startSpy).toHaveBeenCalledWith('a');
+      expect(rmSpy).toHaveBeenCalled();
+    });
+  });
+
+  describe('stuck-session watchdog', () => {
+    let rmSpy: jest.SpiedFunction<typeof fs.promises.rm>;
+
+    beforeEach(() => {
+      rmSpy = jest.spyOn(fs.promises, 'rm').mockResolvedValue(undefined);
+    });
+
+    afterEach(() => {
+      rmSpy.mockRestore();
+    });
+
+    it('recovers failed authenticated sessions during the watchdog scan', async () => {
+      (repository.find as jest.Mock).mockResolvedValue([
+        createMockSession({
+          id: 'failed-1',
+          name: 'failed-session',
+          phone: '393711111111',
+          status: SessionStatus.FAILED,
+        }),
+      ]);
+      const forceKillSpy = jest.spyOn(service, 'forceKill').mockResolvedValue(undefined as never);
+      const startSpy = jest.spyOn(service, 'start').mockResolvedValue(undefined as never);
+
+      await (
+        service as unknown as {
+          runStuckSessionWatchdog: () => Promise<void>;
+        }
+      ).runStuckSessionWatchdog();
+
+      expect(forceKillSpy).toHaveBeenCalledWith('failed-1');
+      expect(startSpy).toHaveBeenCalledWith('failed-1');
+      expect(rmSpy).toHaveBeenCalled();
+    });
+
+    it('skips sessions that are already being auto-recovered', async () => {
+      (repository.find as jest.Mock).mockResolvedValue([
+        createMockSession({
+          id: 'failed-1',
+          name: 'failed-session',
+          phone: '393711111111',
+          status: SessionStatus.FAILED,
+        }),
+      ]);
+      (
+        service as unknown as {
+          recoveringSessions: Set<string>;
+        }
+      ).recoveringSessions.add('failed-1');
+      const forceKillSpy = jest.spyOn(service, 'forceKill').mockResolvedValue(undefined as never);
+      const startSpy = jest.spyOn(service, 'start').mockResolvedValue(undefined as never);
+
+      await (
+        service as unknown as {
+          runStuckSessionWatchdog: () => Promise<void>;
+        }
+      ).runStuckSessionWatchdog();
+
+      expect(forceKillSpy).not.toHaveBeenCalled();
+      expect(startSpy).not.toHaveBeenCalled();
     });
   });
 });

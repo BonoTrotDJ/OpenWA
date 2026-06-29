@@ -135,6 +135,8 @@ services:
       - WEBHOOK_TIMEOUT=${WEBHOOK_TIMEOUT:-10000}
       - WEBHOOK_MAX_RETRIES=${WEBHOOK_MAX_RETRIES:-3}
       - WEBHOOK_RETRY_DELAY=${WEBHOOK_RETRY_DELAY:-5000}
+      # Consenti l'host interno n8n come destinazione webhook (SSRF guard altrimenti blocca gli IP privati)
+      - SSRF_ALLOWED_HOSTS=${SSRF_ALLOWED_HOSTS:-n8n}
       # Rate Limit
       - RATE_LIMIT_TTL=${RATE_LIMIT_TTL:-60}
       - RATE_LIMIT_MAX=${RATE_LIMIT_MAX:-100}
