@@ -19,6 +19,8 @@ import { Message, MessageDirection, MessageStatus } from '../message/entities/me
 import { MessageBatch } from '../message/entities/message-batch.entity';
 import { CreateSessionDto } from './dto';
 import { EngineFactory } from '../../engine/engine.factory';
+import { LidMappingStoreService } from '../../engine/identity/lid-mapping-store.service';
+import { userPart } from '../../engine/identity/wa-id';
 import { paginate, ListOptions, resolveListWindow } from '../../common/utils/paginate';
 import { isUniqueConstraintError } from '../../common/utils/unique-constraint.util';
 import {
@@ -114,9 +116,9 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
   // Reconnection state per session
   private reconnectStates: Map<string, ReconnectState> = new Map();
 
-  // Last session.status value dispatched to webhooks per session. Some engines signal one transition
-  // via BOTH onStateChanged and a dedicated callback (onQRCode/onDisconnected), so this guards the
-  // webhook POST against firing the same status twice. Cleared on delete().
+  // Last session.status value broadcast per session. Some engines signal one transition via BOTH
+  // onStateChanged and a dedicated callback (onQRCode/onDisconnected), so this guards both the WS emit
+  // and the webhook POST against firing the same status twice. Cleared on delete().
   private readonly lastDispatchedStatus = new Map<string, SessionStatus>();
 
   // Sessions currently being stopped/deleted. An in-flight executeReconnect awaits
@@ -151,6 +153,10 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
     private readonly hookManager: HookManager,
     @Optional()
     private readonly configService?: ConfigService,
+    // Shared lid<->phone table (global). Used to persist an inbound @lid sender's resolved phone so
+    // an inbound-only migrated contact's `@lid` and `@c.us` rows bridge in the read-path (#583 R3 Ph2).
+    @Optional()
+    private readonly lidMappingStore?: LidMappingStoreService,
   ) {}
 
   /**
@@ -279,6 +285,18 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
     }
   }
 
+  /**
+   * Evict a terminally-failed or abandoned engine from the map and SIGKILL its browser process
+   * (best-effort, time-bounded via teardownEngineSafely). An engine left in the map keeps holding a
+   * concurrency slot and makes a later start() see the session as "already started"; forceDestroy()
+   * (not the graceful destroy()) is used because such an engine's browser/CDP connection is typically
+   * already broken, so a graceful close would only time out before the process is reaped.
+   */
+  private evictAndForceDestroy(id: string, engine: IWhatsAppEngine): void {
+    this.engines.delete(id);
+    void this.teardownEngineSafely(id, engine, e => e.forceDestroy(), 'force-destroy');
+  }
+
   async create(dto: CreateSessionDto): Promise<Session> {
     // Check if session with same name exists
     const existing = await this.sessionRepository.findOne({
@@ -297,9 +315,20 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
       status: SessionStatus.CREATED,
     });
 
-    const saved = await this.dataSource.transaction(async manager => {
-      return await manager.save(session);
-    });
+    // The findOne pre-check above is a fast path for the common case, but it's a check-then-insert
+    // TOCTOU: two concurrent same-name creates both pass it, then one hits the name UNIQUE constraint.
+    // Translate that violation to a 409 (matching the pre-check) instead of leaking a raw 500.
+    let saved: Session;
+    try {
+      saved = await this.dataSource.transaction(async manager => {
+        return await manager.save(session);
+      });
+    } catch (err) {
+      if (isUniqueConstraintError(err)) {
+        throw new ConflictException(`Session with name '${dto.name}' already exists`);
+      }
+      throw err;
+    }
     this.logger.log(`Session created: ${saved.name}`, {
       sessionId: saved.id,
       action: 'create',
@@ -370,11 +399,13 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
     this.cancelReconnect(id);
 
     try {
-      // Stop engine if running — time-bounded + isolated so a stuck Chromium destroy() can't wedge
-      // the delete; the Map is reconciled and the DB removal proceeds regardless of the outcome.
+      // Stop engine if running — time-bounded + isolated so a stuck Chromium can't wedge the delete;
+      // the Map is reconciled and the DB removal proceeds regardless of the outcome. Use forceDestroy()
+      // (SIGKILL) rather than a graceful destroy(): the session is being removed permanently, so there is
+      // no session state worth saving, and a wedged Chromium must be reaped, not left to time out.
       const engine = this.engines.get(id);
       if (engine) {
-        await this.teardownEngineSafely(id, engine, e => e.destroy(), 'destroy');
+        await this.teardownEngineSafely(id, engine, e => e.forceDestroy(), 'force-destroy');
         this.engines.delete(id);
       }
 
@@ -460,7 +491,29 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
       const { maxAttempts, baseDelay } = resolveReconnectConfig(session.config);
       this.reconnectStates.set(id, { attempts: 0, timer: null, maxAttempts, baseDelay });
 
-      await this.initializeEngine(id, session);
+      try {
+        await this.initializeEngine(id, session);
+      } catch (err) {
+        // engine.initialize() failed AFTER the engine was registered (initializeEngine sets it before
+        // initializing). Evict + tear it down so the session doesn't wedge at "already started" with a
+        // leaked Chromium/socket permanently holding a concurrency slot. initializingSessions serializes
+        // start(), so the engine in the map here is the one this start just created.
+        //
+        // Use forceDestroy(), not destroy(): initialize() failing usually means the underlying
+        // browser/CDP connection is already broken (e.g. a "Target closed" crash mid-injection), so
+        // a graceful destroy() has nothing live to talk to — it can only time out via
+        // teardownEngineSafely's race, after which the orphaned Chromium process is never actually
+        // killed. forceDestroy() SIGKILLs the OS process directly, the same recovery force-kill uses
+        // for a wedged engine, which is exactly the state this catch block is handling.
+        const orphan = this.engines.get(id);
+        if (orphan) {
+          this.engines.delete(id);
+          this.sessionErrors.set(id, err instanceof Error ? err.message : String(err));
+          await this.teardownEngineSafely(id, orphan, e => e.forceDestroy(), 'force-destroy');
+          await this.updateStatus(id, SessionStatus.FAILED).catch(() => undefined);
+        }
+        throw err;
+      }
 
       // A stop()/delete() may have landed while we awaited engine.initialize() — if so, tear down the
       // engine we just registered so the session isn't resurrected to READY (mirrors the post-init
@@ -526,6 +579,7 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
           const metadata: Record<string, unknown> = {};
           if (m.media) metadata.media = m.media;
           if (m.quotedMessage) metadata.quotedMessage = m.quotedMessage;
+          if (m.call) metadata.call = m.call;
           const row = this.messageRepository.create({
             sessionId: id,
             waMessageId: m.id,
@@ -643,13 +697,20 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
         }
         this.sessionErrors.delete(id);
 
-        void this.sessionRepository.update(id, {
-          status: SessionStatus.READY,
-          phone,
-          pushName,
-          connectedAt: new Date(),
-          lastActiveAt: new Date(),
-        });
+        void this.sessionRepository
+          .update(id, {
+            status: SessionStatus.READY,
+            phone,
+            pushName,
+            connectedAt: new Date(),
+            lastActiveAt: new Date(),
+          })
+          .catch(err =>
+            this.logger.warn('Failed to persist session ready state', {
+              sessionId: id,
+              error: err instanceof Error ? err.message : String(err),
+            }),
+          );
       },
       onMessage: (message): void => {
         if (!this.isLiveEngine(id, engine)) return;
@@ -680,7 +741,7 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
           action: 'message_received',
         });
         // Update last active timestamp
-        void this.sessionRepository.update(id, { lastActiveAt: new Date() });
+        void this.sessionRepository.update(id, { lastActiveAt: new Date() }).catch(() => undefined);
         // Convert IncomingMessage to plain object for dispatch
         const messageData = { ...message };
 
@@ -713,11 +774,17 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
             if (incoming.quotedMessage) {
               metadata.quotedMessage = incoming.quotedMessage;
             }
+            if (incoming.call) {
+              metadata.call = incoming.call;
+            }
+
+            const chatName = incoming.contact?.pushName ?? incoming.contact?.name ?? undefined;
 
             const dbMessage = this.messageRepository.create({
               sessionId: id,
               waMessageId: incoming.id,
               chatId: incoming.chatId,
+              chatName,
               from: incoming.from,
               to: incoming.to,
               body: incoming.body,
@@ -727,6 +794,12 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
               status: MessageStatus.SENT,
               metadata: Object.keys(metadata).length > 0 ? metadata : undefined,
             });
+
+            // The hook chain above is async; a delete()/teardown can retire this engine while it
+            // awaits. Re-check liveness so a late continuation can't persist an orphan messages row
+            // (the row has no FK, so a session-delete cleanup would never reap it) or dispatch for a
+            // session that no longer exists. Mirrors the synchronous isLiveEngine gate at entry.
+            if (!this.isLiveEngine(id, engine)) return;
 
             // De-duplicate at the source: the engine can re-fire `message` for one inbound message
             // (#464). UNIQUE(sessionId, waMessageId) makes the insert the atomic dedup oracle — a
@@ -783,7 +856,7 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
           action: 'message_sent',
         });
         // Update last active timestamp
-        void this.sessionRepository.update(id, { lastActiveAt: new Date() });
+        void this.sessionRepository.update(id, { lastActiveAt: new Date() }).catch(() => undefined);
         const messageData = { ...message };
 
         // Execute hook for message sent - plugins can modify or stop processing
@@ -908,10 +981,15 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
         // Flag the stored message as revoked (best-effort; the message may not be in the
         // DB). The dashboard renders the localized "message deleted" text, so no display
         // string is persisted here.
+        //
+        // Match on `revokedId` (the ORIGINAL deleted message's id) when present: on wwebjs
+        // `message.id` is the revocation notification, which never matches a stored row.
+        // `revokedId` falls back to `id` (Baileys, where the two are the same).
+        const revokedWaMessageId = message.revokedId ?? message.id;
         void this.messageRepository
-          .update({ sessionId: id, waMessageId: message.id }, { body: '', type: 'revoked' })
+          .update({ sessionId: id, waMessageId: revokedWaMessageId }, { body: '', type: 'revoked' })
           .catch(err => {
-            this.logger.error(`Failed to update revoked message: ${message.id}`, String(err));
+            this.logger.error(`Failed to update revoked message: ${revokedWaMessageId}`, String(err));
           });
 
         // Notify consumers regardless of whether the row existed: webhook (message.revoked
@@ -1010,6 +1088,11 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
         );
 
         void this.updateStatus(id, SessionStatus.FAILED);
+
+        // onError is terminal (no reconnect is scheduled — re-scan is required). Evict the dead engine
+        // and SIGKILL its process: leaving it in the map would hold a concurrency slot indefinitely and
+        // make the next start() reject the session as "already started" instead of re-initializing it.
+        this.evictAndForceDestroy(id, engine);
       },
     });
   }
@@ -1124,7 +1207,16 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
       // registered so it isn't orphaned (the session is meant to be down). delete() clears its
       // teardown mark before this slow init resolves, so re-check the session row exists, not just
       // the mark — otherwise a delete that raced the reconnect leaks a live Chromium/socket.
-      if (await this.isSessionRetired(id)) {
+      // Guard the retirement DB read itself: a transient findOne failure must NOT fall through to the
+      // catch below, which would misread the freshly-built, HEALTHY engine as a half-built one and
+      // force-kill the session we just recovered. On a read error, assume not-retired and keep it.
+      let retired: boolean;
+      try {
+        retired = await this.isSessionRetired(id);
+      } catch {
+        retired = false;
+      }
+      if (retired) {
         const resurrected = this.engines.get(id);
         if (resurrected) {
           await this.teardownEngineSafely(id, resurrected, e => e.destroy(), 'destroy');
@@ -1138,6 +1230,14 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
         sessionId: id,
         action: 'reconnect_error',
       });
+      // initializeEngine registers the engine in the map BEFORE engine.initialize() runs, so a rejected
+      // re-init leaves a half-built engine behind. Evict + reap it: otherwise a reconnect that later
+      // exhausts its attempts strands an orphaned Chromium holding a concurrency slot, and the next
+      // start() sees the session as "already started".
+      const halfBuilt = this.engines.get(id);
+      if (halfBuilt) {
+        this.evictAndForceDestroy(id, halfBuilt);
+      }
       // Schedule another attempt
       this.scheduleReconnect(id, session);
     }
@@ -1335,6 +1435,12 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
       }
     }
     this.lidPhoneCache.set(key, phone);
+    // Persist a real @lid -> phone resolution so the read-path can bridge this contact's `@lid` and
+    // `@c.us` rows even when the operator never sent to them (#583 R3 Phase 2). Reuses the resolution
+    // above — no extra network call — and is fire-and-forget so dispatch never blocks/fails on it.
+    if (phone) {
+      void this.lidMappingStore?.remember(userPart(contactId), phone, sessionId)?.catch(() => {});
+    }
     return phone;
   }
 
@@ -1423,13 +1529,12 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
       status,
       action: 'status_update',
     });
-    // Emit real-time event to connected WebSocket clients
-    this.eventsGateway.emitSessionStatus(id, status);
-    // Mirror the status change to subscribed webhooks. Some engines signal one transition via both
-    // onStateChanged AND a dedicated callback (onQRCode/onDisconnected), which would POST the same
-    // status twice — dispatch only when the status actually changed from the last one we sent.
+    // Mirror the status change to WS clients AND subscribed webhooks — both de-duped. Some engines signal
+    // one transition via both onStateChanged AND a dedicated callback (onQRCode/onDisconnected), which
+    // would otherwise emit/POST the same status twice; only act when it actually changed from the last one.
     if (this.lastDispatchedStatus.get(id) !== status) {
       this.lastDispatchedStatus.set(id, status);
+      this.eventsGateway.emitSessionStatus(id, status);
       void this.webhookService.dispatch(id, 'session.status', { sessionId: id, status });
     }
   }

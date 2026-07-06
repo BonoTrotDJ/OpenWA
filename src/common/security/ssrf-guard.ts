@@ -12,6 +12,14 @@ export class SsrfBlockedError extends Error {
 }
 
 /**
+ * Generic, non-revealing message to return to an API caller when an outbound URL is SSRF-blocked. The
+ * raw SsrfBlockedError message names the resolved internal IP ("… resolves to a blocked internal address:
+ * 10.0.0.5"), which is a recon / DNS-rebind oracle, so it must never reach a client — log the detail
+ * server-side and return this instead. Shared by the single-send, bulk, and webhook-registration paths.
+ */
+export const SSRF_BLOCKED_CLIENT_MESSAGE = 'Destination address is not allowed';
+
+/**
  * Outbound webhook SSRF protection. Default ON; disable only with an explicit
  * WEBHOOK_SSRF_PROTECT=false (e.g. a closed network that delivers to internal sidecars — prefer
  * the SSRF_ALLOWED_HOSTS escape-hatch instead of disabling protection wholesale).
@@ -133,6 +141,7 @@ export function isBlockedAddress(ip: string): boolean {
     const firstHextet = lower.split(':')[0];
     if (firstHextet.startsWith('fc') || firstHextet.startsWith('fd')) return true; // ULA fc00::/7
     if (/^fe[89ab]/.test(firstHextet)) return true; // link-local fe80::/10
+    if (/^fe[c-f]/.test(firstHextet)) return true; // deprecated site-local fec0::/10 (RFC 3879)
 
     // IPv6 forms that embed an IPv4 — 6to4 (2002::/16), NAT64 (64:ff9b::/96), and the deprecated
     // IPv4-compatible ::/96 — are classified by the embedded address so they reach the IPv4 blocklist,

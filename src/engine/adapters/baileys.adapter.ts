@@ -3,7 +3,7 @@ import * as path from 'path';
 import * as qrcode from 'qrcode';
 import type * as BaileysLib from '@whiskeysockets/baileys';
 import type { AnyMessageContent, MiscMessageGenerationOptions, WAMessage, WASocket } from '@whiskeysockets/baileys';
-import { buildIncomingMessageFromBaileys, mapBaileysStatus } from './baileys-message-mapper';
+import { buildIncomingMessageFromBaileys, extractBaileysBody, mapBaileysStatus } from './baileys-message-mapper';
 import { mapBaileysGroup, mapBaileysGroupInfo } from './baileys-group-mapper';
 import type { ILogger } from '@whiskeysockets/baileys/lib/Utils/logger.js';
 import {
@@ -25,6 +25,7 @@ import {
   MessageReaction,
   MessageResult,
   PaginatedProducts,
+  PollInput,
   Product,
   ProductQueryOptions,
   ReactionEvent,
@@ -41,6 +42,7 @@ import { MessageNotFoundError } from '../../common/errors/message-not-found.erro
 import { createLogger } from '../../common/services/logger.service';
 import { BaileysAdapterConfig, BaileysLogger } from '../types/baileys.types';
 import { BaileysSessionStore } from './baileys-session-store';
+import { buildVCard } from './vcard';
 import {
   capInboundMedia,
   coerceDeclaredSize,
@@ -188,7 +190,7 @@ export class BaileysAdapter implements IWhatsAppEngine {
     }
 
     // An internal reconnect (transient drop) overwrites this.sock WITHOUT going through
-    // disconnect/logout/destroy, so the previous socket's WebSocket and the 9 ev listeners we
+    // disconnect/logout/destroy, so the previous socket's WebSocket and the 10 ev listeners we
     // register below would leak on every reconnect. Tear the prior socket down first. Detach OUR
     // connection.update listener BEFORE end(): Baileys' own end() synchronously emits a synthetic
     // connection.update {connection:'close'}, which — if still wired — would re-enter
@@ -205,6 +207,7 @@ export class BaileysAdapter implements IWhatsAppEngine {
         previous.ev.removeAllListeners('chats.upsert');
         previous.ev.removeAllListeners('chats.update');
         previous.ev.removeAllListeners('messaging-history.set');
+        previous.ev.removeAllListeners('chats.phoneNumberShare');
         previous.end(undefined);
       } catch {
         // end() may already have run from Baileys' own close handler — a safe no-op.
@@ -263,7 +266,7 @@ export class BaileysAdapter implements IWhatsAppEngine {
       const h = history as unknown as { lidPnMappings?: { lid: string; pn: string }[]; syncType?: unknown };
       const lidPnMappings = h.lidPnMappings;
       this.sessionStore.addLidMappings(lidPnMappings ?? []);
-      this.captureHistoryMessages(history.messages ?? []);
+      void this.captureHistoryMessages(history.messages ?? []);
       this.logger.debug('History sync received', {
         action: 'baileys_history_set',
         sessionId: this.config.sessionId,
@@ -467,18 +470,21 @@ export class BaileysAdapter implements IWhatsAppEngine {
 
   // ----- Messaging -----
 
-  async sendTextMessage(chatId: string, text: string): Promise<MessageResult> {
+  async sendTextMessage(chatId: string, text: string, mentions?: string[]): Promise<MessageResult> {
     this.ensureReady();
     const options = this.withEphemeral(chatId);
+    const content = { text, ...this.withMentions(mentions) };
     const sent = options
-      ? await this.sock!.sendMessage(chatId, { text }, options)
-      : await this.sock!.sendMessage(chatId, { text });
+      ? await this.sock!.sendMessage(chatId, content, options)
+      : await this.sock!.sendMessage(chatId, content);
     if (sent) {
       void this.config.messageStore?.put(this.config.sessionId, sent).catch(err =>
         this.logger.warn('Failed to persist sent message to store', {
           error: err instanceof Error ? err.message : String(err),
         }),
       );
+      // Parity with the wwjs engine's message_create → message.sent (see emitOwnSendEcho).
+      void this.emitOwnSendEcho(sent);
     }
     return {
       id: sent?.key?.id ?? '',
@@ -503,25 +509,42 @@ export class BaileysAdapter implements IWhatsAppEngine {
   async sendChatState(chatId: string, state: ChatState): Promise<void> {
     this.ensureReady();
     const presence = state === 'typing' ? 'composing' : state === 'recording' ? 'recording' : 'paused';
-    await this.sock!.sendPresenceUpdate(presence, chatId);
+    try {
+      await this.sock!.sendPresenceUpdate(presence, chatId);
+    } catch (error) {
+      // Presence is best-effort — a failure here must never surface as a 500 on the direct typing
+      // endpoint or MCP tool (mirrors the whatsapp-web.js adapter; #583 R4). A migrated contact can
+      // yield `No LID for user` on the presence path even when the actual send succeeds.
+      this.logger.warn(`Could not set chat state '${state}' for ${chatId} (best-effort)`, { error: String(error) });
+    }
   }
 
   async sendImageMessage(chatId: string, media: MediaInput): Promise<MessageResult> {
     this.ensureReady();
     const { data, mimetype } = await this.resolveMediaBuffer(media);
-    return this.sendContent(chatId, { image: data, caption: media.caption, mimetype });
+    return this.sendContent(chatId, {
+      image: data,
+      caption: media.caption,
+      mimetype,
+      ...this.withMentions(media.mentions),
+    });
   }
 
   async sendVideoMessage(chatId: string, media: MediaInput): Promise<MessageResult> {
     this.ensureReady();
     const { data, mimetype } = await this.resolveMediaBuffer(media);
-    return this.sendContent(chatId, { video: data, caption: media.caption, mimetype });
+    return this.sendContent(chatId, {
+      video: data,
+      caption: media.caption,
+      mimetype,
+      ...this.withMentions(media.mentions),
+    });
   }
 
   async sendAudioMessage(chatId: string, media: MediaInput): Promise<MessageResult> {
     this.ensureReady();
     const { data, mimetype } = await this.resolveMediaBuffer(media);
-    return this.sendContent(chatId, { audio: data, mimetype, ptt: false });
+    return this.sendContent(chatId, { audio: data, mimetype, ptt: media.ptt ?? false });
   }
 
   async sendDocumentMessage(chatId: string, media: MediaInput): Promise<MessageResult> {
@@ -532,6 +555,7 @@ export class BaileysAdapter implements IWhatsAppEngine {
       mimetype,
       fileName: media.filename ?? 'file',
       caption: media.caption,
+      ...this.withMentions(media.mentions),
     });
   }
 
@@ -556,7 +580,20 @@ export class BaileysAdapter implements IWhatsAppEngine {
   async sendContactMessage(chatId: string, contact: ContactCard): Promise<MessageResult> {
     this.ensureReady();
     return this.sendContent(chatId, {
-      contacts: { displayName: contact.name, contacts: [{ vcard: this.buildVCard(contact) }] },
+      contacts: { displayName: contact.name, contacts: [{ vcard: buildVCard(contact) }] },
+    });
+  }
+
+  async sendPollMessage(chatId: string, poll: PollInput): Promise<MessageResult> {
+    this.ensureReady();
+    // selectableCount 1 = single choice; 0 = no limit, which is how WhatsApp expresses
+    // "allow multiple answers". Baileys generates the poll's messageSecret itself.
+    return this.sendContent(chatId, {
+      poll: {
+        name: poll.name,
+        values: poll.options,
+        selectableCount: poll.allowMultipleAnswers ? 0 : 1,
+      },
     });
   }
 
@@ -645,6 +682,16 @@ export class BaileysAdapter implements IWhatsAppEngine {
    */
   private toEngineParticipants(participants: string[]): string[] {
     return participants.map(p => this.sessionStore.toEngineJid(p));
+  }
+
+  /**
+   * Build the `{ mentions }` slice of a Baileys message content, de-normalizing neutral `@c.us` WIDs to
+   * the engine dialect. Returns an empty object when none are given so the content is byte-identical to
+   * the pre-#530 send (no stray `mentions` key). The text must still contain the `@<number>` token for
+   * WhatsApp to render the tag — that is the caller's responsibility.
+   */
+  private withMentions(mentions?: string[]): { mentions?: string[] } {
+    return mentions?.length ? { mentions: this.toEngineParticipants(mentions) } : {};
   }
 
   async leaveGroup(groupId: string): Promise<void> {
@@ -907,7 +954,13 @@ export class BaileysAdapter implements IWhatsAppEngine {
       // sender resolves to its phone in this message and for later contact lookups (#362). The pairs
       // also write through to the persistent lid->phone table via addLidMappings.
       this.sessionStore.recordKeyLidMappings(msg.key);
-      const contentType = b.getContentType(msg.message ?? undefined);
+      // A live disappearing message (also viewOnce / documentWithCaption / edited) arrives wrapped, so the
+      // raw `getContentType` returns the OUTER wrapper key (e.g. 'ephemeralMessage') and downstream type/
+      // body/media/location detection would miss the real inner content. Normalize ONCE so the true inner
+      // type drives routing here AND mapMessage. normalizeMessageContent leaves protocolMessage and
+      // reactionMessage untouched, so the early-return branches below still match.
+      const normalizedRoot = b.normalizeMessageContent(msg.message ?? undefined) ?? msg.message ?? undefined;
+      const contentType = b.getContentType(normalizedRoot);
 
       // --- protocolMessage REVOKE: don't emit onMessage ---
       if (contentType === 'protocolMessage') {
@@ -917,6 +970,10 @@ export class BaileysAdapter implements IWhatsAppEngine {
           const to = msg.key.fromMe === true ? remoteJid : this.normalizedSelfJid();
           const revoked: RevokedMessage = {
             id: pm.key?.id ?? '',
+            // The REVOKE protocolMessage's key points at the ORIGINAL deleted message,
+            // so `id` already IS the original here. Mirror it into `revokedId` so that
+            // field is the reliable cross-engine handle (wwebjs sets it separately).
+            revokedId: pm.key?.id ?? undefined,
             chatId: this.sessionStore.toNeutralJid(remoteJid),
             from: this.sessionStore.toNeutralJid(from),
             to: this.sessionStore.toNeutralJid(to),
@@ -1018,26 +1075,30 @@ export class BaileysAdapter implements IWhatsAppEngine {
     return withInboundDownloadTimeout(download, inboundMediaTimeoutMs(), () => stream?.destroy?.());
   }
 
-  private async mapMessage(msg: WAMessage, contentType: string | undefined): Promise<IncomingMessage> {
+  private async mapMessage(
+    msg: WAMessage,
+    contentType: string | undefined,
+    opts?: { skipMediaDownload?: boolean },
+  ): Promise<IncomingMessage> {
     const b = await this.loadLib();
     const content = msg.message ?? {};
+    // Read body/isPtt off the NORMALIZED content: a disappearing message (ephemeralMessage), a captioned
+    // document (documentWithCaptionMessage) and viewOnce/edited wrappers nest the real text/caption under
+    // an inner message, so the raw wrapper exposes none at top level. Identity no-op when unwrapped.
+    const normalized = b.normalizeMessageContent(content) ?? content;
 
-    // Body: text first, then media caption as fallback.
-    const body =
-      content.conversation ??
-      content.extendedTextMessage?.text ??
-      content.imageMessage?.caption ??
-      content.videoMessage?.caption ??
-      content.documentMessage?.caption ??
-      '';
+    // Body: text first, then media caption, then WhatsApp Business interactive shapes (#562).
+    const body = extractBaileysBody(normalized);
 
     // --- location ---
     // ILocationMessage has name/address; ILiveLocationMessage does not — use the static variant only.
     let location: IncomingMessage['location'];
     if (contentType === 'locationMessage' || contentType === 'liveLocationMessage') {
-      const lm = content.locationMessage ?? content.liveLocationMessage;
+      // Read off the NORMALIZED content: an ephemeral/disappearing-chat location nests under the wrapper,
+      // so the raw `content.locationMessage` is undefined and the coordinates would be silently dropped.
+      const lm = normalized.locationMessage ?? normalized.liveLocationMessage;
       if (lm) {
-        const staticLm = content.locationMessage; // only ILocationMessage has name/address
+        const staticLm = normalized.locationMessage; // only ILocationMessage has name/address
         location = {
           latitude: lm.degreesLatitude ?? 0,
           longitude: lm.degreesLongitude ?? 0,
@@ -1057,7 +1118,9 @@ export class BaileysAdapter implements IWhatsAppEngine {
       contentType === 'documentWithCaptionMessage' ||
       contentType === 'stickerMessage';
     if (isMediaType) {
-      if (!isMediaDownloadEnabled()) {
+      // The outbound "sent" echo passes skipMediaDownload: the sender already holds the media, and for
+      // parity with the wwjs message.sent (which carries no media buffer) we emit only the marker here.
+      if (opts?.skipMediaDownload || !isMediaDownloadEnabled()) {
         // Emit the omitted marker so the media field is present (webhook/n8n/dashboard contract).
         // mimetype is available pre-download from the message content.
         const normalizedContent = b.normalizeMessageContent(content) ?? content;
@@ -1149,6 +1212,7 @@ export class BaileysAdapter implements IWhatsAppEngine {
               stanzaId?: string | null;
               quotedMessage?: Record<string, unknown> | null;
               expiration?: number | null;
+              mentionedJid?: string[] | null;
             };
           }
         | undefined
@@ -1179,7 +1243,7 @@ export class BaileysAdapter implements IWhatsAppEngine {
         participant: msg.key.participant ?? undefined,
         body,
         contentType,
-        isPtt: content.audioMessage?.ptt === true,
+        isPtt: normalized.audioMessage?.ptt === true,
         timestamp: this.toUnixSeconds(msg.messageTimestamp),
         pushName: msg.pushName ?? undefined,
         selfJid: this.normalizedSelfJid(),
@@ -1187,6 +1251,7 @@ export class BaileysAdapter implements IWhatsAppEngine {
         location,
         quotedMessage,
         ephemeralDuration: contextInfo?.expiration ?? undefined,
+        mentionedJids: contextInfo?.mentionedJid ?? undefined,
       },
       jid => this.sessionStore.toNeutralJid(jid),
     );
@@ -1198,10 +1263,11 @@ export class BaileysAdapter implements IWhatsAppEngine {
    * `onHistoryMessages` callback, harvesting `pushName` into contacts on the way (history `contacts`
    * carry no names) and seeding each chat's last-message preview.
    */
-  private captureHistoryMessages(messages: WAMessage[]): void {
+  private async captureHistoryMessages(messages: WAMessage[]): Promise<void> {
     if (!messages.length) {
       return;
     }
+    const b = await this.loadLib();
     const nameUpdates: { id: string; notify: string }[] = [];
     const mapped: IncomingMessage[] = [];
     for (const msg of messages) {
@@ -1214,7 +1280,7 @@ export class BaileysAdapter implements IWhatsAppEngine {
       // Seed the chat's last-message preview + sort time (newest wins); else history-only chats
       // would read "No messages yet".
       this.sessionStore.recordMessage(msg);
-      const incoming = this.mapHistoryMessage(msg);
+      const incoming = this.mapHistoryMessage(b, msg);
       if (incoming) {
         mapped.push(incoming);
       }
@@ -1262,26 +1328,26 @@ export class BaileysAdapter implements IWhatsAppEngine {
    * messages would be ruinous; the type is kept, the payload dropped). Returns null for protocol /
    * reaction / key / empty messages, which carry nothing for the chat view.
    */
-  private mapHistoryMessage(msg: WAMessage): IncomingMessage | null {
-    const content = msg.message;
-    if (!content || !msg.key?.remoteJid || !msg.key.id) {
+  private mapHistoryMessage(b: typeof BaileysLib, msg: WAMessage): IncomingMessage | null {
+    const raw = msg.message;
+    if (!raw || !msg.key?.remoteJid || !msg.key.id) {
       return null;
     }
-    const contentType = Object.keys(content)[0];
+    // Unwrap ephemeral/viewOnce/documentWithCaption/edited wrappers so the real type and body surface —
+    // else a disappearing-chat message maps to type 'unknown' with an empty body. Identity no-op when
+    // already unwrapped. Derive ONE contentType from the normalized content for both the skip-filter and
+    // the type mapping, and reuse extractBaileysBody (the same body extraction the live path uses).
+    const content = b.normalizeMessageContent(raw) ?? raw;
+    const contentType = b.getContentType(content);
     if (
+      !contentType ||
       contentType === 'protocolMessage' ||
       contentType === 'reactionMessage' ||
       contentType === 'senderKeyDistributionMessage'
     ) {
       return null;
     }
-    const body =
-      content.conversation ??
-      content.extendedTextMessage?.text ??
-      content.imageMessage?.caption ??
-      content.videoMessage?.caption ??
-      content.documentMessage?.caption ??
-      '';
+    const body = extractBaileysBody(content);
     return buildIncomingMessageFromBaileys(
       {
         id: msg.key.id,
@@ -1326,20 +1392,6 @@ export class BaileysAdapter implements IWhatsAppEngine {
   }
 
   /** Build a minimal WhatsApp-compatible vCard from a neutral contact card. */
-  private buildVCard(contact: ContactCard): string {
-    const clean = (s: string): string => s.replace(/[\r\n]+/g, ' ');
-    const name = clean(contact.name);
-    const number = clean(contact.number);
-    const waid = number.replace(/\D/g, '');
-    return [
-      'BEGIN:VCARD',
-      'VERSION:3.0',
-      `FN:${name}`,
-      `TEL;type=CELL;type=VOICE;waid=${waid}:${number}`,
-      'END:VCARD',
-    ].join('\n');
-  }
-
   /**
    * Fold the chat's known disappearing-messages timer into Baileys' send options so outbound messages
    * honor the chat's ephemeral setting (#473). Returns `options` unchanged when no positive timer is
@@ -1375,8 +1427,36 @@ export class BaileysAdapter implements IWhatsAppEngine {
           error: err instanceof Error ? err.message : String(err),
         }),
       );
+      // wwjs fires `message_create` for its own API sends, which SessionService turns into `message.sent`.
+      // Baileys' own socket-sends echo back only as a `type:'append'` upsert (skipped as history sync), so
+      // that event never fired for API sends. Emit the outbound "created" callback here for parity —
+      // best-effort and off the response path, with no media re-download (matching the wwjs payload).
+      void this.emitOwnSendEcho(sent);
     }
     return { id: sent?.key?.id ?? '', timestamp: this.toUnixSeconds(sent?.messageTimestamp) };
+  }
+
+  /**
+   * Emit the engine-neutral "message created" callback for a message this session just sent via the API,
+   * so downstream `message.sent` webhook/WS/hook delivery matches the whatsapp-web.js engine. Best-effort:
+   * a mapping failure must never fail the send that already succeeded.
+   */
+  private async emitOwnSendEcho(sent: WAMessage): Promise<void> {
+    if (!this.callbacks.onMessageCreate) return;
+    try {
+      const b = await this.loadLib();
+      if (!sent.message || !sent.key?.remoteJid) return;
+      const normalizedRoot = b.normalizeMessageContent(sent.message) ?? sent.message;
+      const contentType = b.getContentType(normalizedRoot);
+      // protocol / reaction / empty own messages carry no neutral "sent" content.
+      if (!contentType || contentType === 'protocolMessage' || contentType === 'reactionMessage') return;
+      const neutral = await this.mapMessage(sent, contentType, { skipMediaDownload: true });
+      this.callbacks.onMessageCreate(neutral);
+    } catch (err) {
+      this.logger.warn('Failed to emit own-send echo', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
 
   /** Resolve a previously-seen message from the store, or throw a clear not-found error. */

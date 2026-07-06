@@ -1,19 +1,23 @@
-import { Controller, Get, Put, Post, Body, BadRequestException } from '@nestjs/common';
+import { Controller, Get, Put, Post, Body, BadRequestException, Optional } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiResponse, ApiBody } from '@nestjs/swagger';
+import { InjectQueue } from '@nestjs/bullmq';
+import { Queue } from 'bullmq';
+import { QUEUE_NAMES } from '../queue/queue-names';
 import { ConfigService } from '@nestjs/config';
 import { DataSource } from 'typeorm';
 import { InjectDataSource } from '@nestjs/typeorm';
 import { Public, RequireRole } from '../auth/decorators/auth.decorators';
 import { ApiKeyRole } from '../auth/entities/api-key.entity';
-import { isPathWithin } from '../../common/utils/path-safety';
+import { isPathWithin, isSafeSessionName } from '../../common/utils/path-safety';
 import { writeSecretFile } from '../../common/utils/secret-file';
 import { EngineFactory } from '../../engine/engine.factory';
 import { getEffectiveWebVersionInfo, resolveCurrentWebVersion } from '../../engine/wa-web-version';
-import { DockerService } from '../docker';
+import { DockerService, MANAGED_DOCKER_PROFILES } from '../docker';
 import { CacheService } from '../../common/cache/cache.service';
 import { StorageService } from '../../common/storage/storage.service';
 import { ShutdownService } from '../../common/services/shutdown.service';
 import { createLogger } from '../../common/services/logger.service';
+import { ImportStorageDto } from './dto/import-storage.dto';
 import * as fs from 'fs';
 import * as path from 'path';
 import { randomUUID } from 'crypto';
@@ -27,7 +31,6 @@ interface InfraStatus {
   redis: { enabled: boolean; connected: boolean; host: string; port: number; builtIn: boolean };
   queue: {
     enabled: boolean;
-    messages: { pending: number; completed: number; failed: number };
     webhooks: { pending: number; completed: number; failed: number };
   };
   storage: { type: 'local' | 's3'; path?: string; bucket?: string; builtIn: boolean; s3Available?: boolean };
@@ -238,6 +241,9 @@ export class InfraController {
     private readonly cacheService: CacheService,
     private readonly storageService: StorageService,
     private readonly shutdownService: ShutdownService,
+    @Optional()
+    @InjectQueue(QUEUE_NAMES.WEBHOOK)
+    private readonly webhookQueue?: Queue,
   ) {}
 
   @Get('status')
@@ -307,6 +313,22 @@ export class InfraController {
     // Re-probe (throttled) so a MinIO/S3 that came up after boot is reflected, not latched unreachable.
     const s3Available = storageType === 's3' ? await this.storageService.refreshS3Availability() : undefined;
 
+    // Live webhook-queue depth (the only real queue). pending = waiting + active + delayed. Degrades to
+    // zeros when the queue is disabled or Redis is unreachable, so the panel never errors the status read.
+    let webhooks = { pending: 0, completed: 0, failed: 0 };
+    if (queueEnabled && this.webhookQueue) {
+      try {
+        const counts = await this.webhookQueue.getJobCounts('wait', 'active', 'delayed', 'completed', 'failed');
+        webhooks = {
+          pending: (counts.wait ?? 0) + (counts.active ?? 0) + (counts.delayed ?? 0),
+          completed: counts.completed ?? 0,
+          failed: counts.failed ?? 0,
+        };
+      } catch (error) {
+        this.logger.warn('Failed to read webhook queue job counts', { error: String(error) });
+      }
+    }
+
     return {
       database: { connected: dbConnected, type: dbType, host: dbHost, builtIn: dbBuiltIn },
       redis: {
@@ -318,8 +340,7 @@ export class InfraController {
       },
       queue: {
         enabled: queueEnabled,
-        messages: { pending: 0, completed: 0, failed: 0 },
-        webhooks: { pending: 0, completed: 0, failed: 0 },
+        webhooks,
       },
       storage: {
         type: storageType,
@@ -604,7 +625,8 @@ export class InfraController {
       return {
         message: `Configuration saved successfully.${profileMsg} Server restart required to apply changes.`,
         saved: true,
-        envPath,
+        // Return a cwd-relative path so the response doesn't disclose the absolute host filesystem layout.
+        envPath: path.relative(process.cwd(), envPath),
         profiles,
       };
     } catch (error) {
@@ -645,7 +667,15 @@ export class InfraController {
       // otherwise tear down the very backend the app is running on. (Known minor limitation: switching
       // away from a built-in backend and then reloading the page before restarting can leave the old
       // container running until the next explicit change.)
-      const toRemove = profilesToRemove.filter(p => !profiles.includes(p));
+      // Only ever tear down OpenWA-managed services. An arbitrary profile name (or the empty string)
+      // would otherwise reach removeService and, via container-name matching, could stop an unrelated
+      // container — so constrain teardown to the managed allowlist and drop anything else.
+      const requested = profilesToRemove.filter(p => !profiles.includes(p));
+      const toRemove = requested.filter(p => MANAGED_DOCKER_PROFILES.includes(p));
+      const ignored = requested.filter(p => !MANAGED_DOCKER_PROFILES.includes(p));
+      if (ignored.length > 0) {
+        this.logger.warn('Ignoring non-managed profiles in profilesToRemove', { ignored });
+      }
 
       // First, remove containers for disabled services
       if (toRemove.length > 0) {
@@ -875,6 +905,13 @@ export class InfraController {
       let sessionsCount = 0;
       if (data.tables.sessions?.length) {
         for (const session of data.tables.sessions) {
+          // A session name becomes the engine auth-directory key, so an unvalidated imported name (this
+          // path bypasses CreateSessionDto) could traverse the filesystem. Skip + warn instead of
+          // throwing, so one bad row doesn't 500 the whole restore.
+          if (!isSafeSessionName(session.name)) {
+            warnings.push(`Skipped session ${session.id}: unsafe name ${JSON.stringify(session.name)}`);
+            continue;
+          }
           try {
             await queryRunner.query(
               `INSERT INTO sessions (id, name, status, phone, "pushName", config, "proxyUrl", "proxyType", "connectedAt", "lastActiveAt", "createdAt", "updatedAt") 
@@ -1172,7 +1209,10 @@ export class InfraController {
 
     return {
       message: 'Storage export completed',
-      download: exportPath,
+      // cwd-relative rather than an absolute host path: doesn't leak the filesystem layout, and the
+      // import round-trip still works because importStorage's existsSync/createReadStream resolve a
+      // relative filePath against the same cwd this was made relative to.
+      download: path.relative(process.cwd(), exportPath),
     };
   }
 
@@ -1182,7 +1222,7 @@ export class InfraController {
   @ApiBody({ description: 'Path to tar.gz file to import' })
   @ApiResponse({ status: 200, description: 'Import result' })
   async importStorage(
-    @Body() body: { filePath: string },
+    @Body() body: ImportStorageDto,
   ): Promise<{ imported: boolean; count: number; storageType: string }> {
     const { filePath } = body;
 

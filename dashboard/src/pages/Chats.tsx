@@ -56,6 +56,9 @@ interface IncomingWsMessage {
   fromMe?: boolean;
   media?: MessageMedia;
   quotedMessage?: { id: string; body: string };
+  // The backend emits `call` as a top-level field on the live `message.received` event (it's only
+  // folded into `metadata` on the persisted/history path), so declare it here to carry it through.
+  call?: { video: boolean; missed: boolean };
   metadata?: ChatMessageView['metadata'];
 }
 
@@ -220,6 +223,7 @@ export function Chats() {
         metadata: newMsg.metadata || {
           media: newMsg.media,
           quotedMessage: newMsg.quotedMessage,
+          call: newMsg.call,
         },
       };
 
@@ -237,13 +241,22 @@ export function Chats() {
       setChats(prevChats => {
         const chatIndex = prevChats.findIndex(c => c.id === newMsg.chatId);
         if (chatIndex === -1) {
-          void loadChats(selectedSessionId);
+          // A message for a chat not in the sidebar. Suppress the refetch ONLY for an outgoing echo
+          // addressed as `@lid`: a LID-migrated contact echoes back `@lid` while the user sent to
+          // `@c.us`, and the sent bubble is already reconciled in the active chat, so refetching on
+          // every such send just churns the chat list (#583 R2). Incoming messages and ordinary
+          // outgoing sends to a genuinely new chat still refetch so the sidebar stays complete.
+          const isMigratedEcho = newMsg.fromMe && (newMsg.chatId?.endsWith('@lid') ?? false);
+          if (!isMigratedEcho) {
+            void loadChats(selectedSessionId);
+          }
           return prevChats;
         }
 
         const updatedChats = [...prevChats];
         const targetChat = { ...updatedChats[chatIndex] };
-        targetChat.lastMessage = newMsg.body;
+        // A location message's body is the (multi-KB) base64 map thumbnail; show a label instead.
+        targetChat.lastMessage = newMsg.type === 'location' ? `📍 ${t('chats.media.location')}` : newMsg.body;
         targetChat.timestamp = newMsg.timestamp;
 
         if (!newMsg.fromMe && (!activeChat || activeChat.id !== targetChat.id)) {
@@ -255,7 +268,7 @@ export function Chats() {
         return updatedChats;
       });
     },
-    [selectedSessionId, activeChat, loadChats, markChatRead, appendMessage, onMessageAppended],
+    [selectedSessionId, activeChat, loadChats, markChatRead, appendMessage, onMessageAppended, t],
   );
 
   const handleIncomingMessageAck = useCallback(
@@ -601,20 +614,23 @@ export function Chats() {
 
   const formatLastMessageSnippet = (chat: Chat) => chat.lastMessage || '';
 
-  const formatChatTime = (timestamp?: number) => {
-    if (!timestamp) return '';
-    const date = new Date(timestamp * 1000);
-    const today = new Date();
-    if (date.toDateString() === today.toDateString()) {
-      return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-    }
-    const yesterday = new Date(today);
-    yesterday.setDate(yesterday.getDate() - 1);
-    if (date.toDateString() === yesterday.toDateString()) {
-      return t('chats.yesterday');
-    }
-    return date.toLocaleDateString([], { month: 'short', day: 'numeric' });
-  };
+  const formatChatTime = useCallback(
+    (timestamp?: number) => {
+      if (!timestamp) return '';
+      const date = new Date(timestamp * 1000);
+      const today = new Date();
+      if (date.toDateString() === today.toDateString()) {
+        return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      }
+      const yesterday = new Date(today);
+      yesterday.setDate(yesterday.getDate() - 1);
+      if (date.toDateString() === yesterday.toDateString()) {
+        return t('chats.yesterday');
+      }
+      return date.toLocaleDateString([], { month: 'short', day: 'numeric' });
+    },
+    [t],
+  );
 
   const filteredChats = chats.filter(
     c =>
@@ -633,9 +649,9 @@ export function Chats() {
           url: getMediaSrc(m.metadata?.media),
           alt: m.body || m.metadata?.media?.filename || '',
           senderName: undefined,
-          timestamp: m.createdAt,
+          timestamp: formatChatTime(m.timestamp || Math.floor(new Date(m.createdAt).getTime() / 1000)),
         })),
-    [messages],
+    [messages, formatChatTime],
   );
 
   return (
@@ -801,9 +817,42 @@ export function Chats() {
 
                       const renderMedia = () => {
                         if (msg.type === 'revoked') return null;
+                        // location/call have no downloadable media payload — render them before the
+                        // mediaInfo gate. The raw body (a base64 thumbnail / empty token) is suppressed below.
+                        if (msg.type === 'location') {
+                          // WhatsApp location messages carry a base64 JPEG map-preview thumbnail in `body`.
+                          const thumb = msg.body && msg.body.length > 100 ? `data:image/jpeg;base64,${msg.body}` : '';
+                          return (
+                            <div className="message-location">
+                              {thumb && (
+                                <img
+                                  src={thumb}
+                                  alt=""
+                                  style={{ maxWidth: 220, borderRadius: 8, display: 'block', marginBottom: 4 }}
+                                />
+                              )}
+                              <span className="message-media-omitted">📍 {t('chats.media.location')}</span>
+                            </div>
+                          );
+                        }
+                        if (msg.type === 'call') {
+                          const call = msg.metadata?.call;
+                          const callKey = call?.video
+                            ? call.missed
+                              ? 'callVideoMissed'
+                              : 'callVideo'
+                            : call?.missed
+                              ? 'callMissed'
+                              : 'call';
+                          return (
+                            <div className="message-media-omitted">
+                              {`${call?.video ? '📹' : '📞'} ${t(`chats.media.${callKey}`)}`}
+                            </div>
+                          );
+                        }
                         if (!mediaInfo) return null;
                         if (mediaInfo.omitted) {
-                          return <div className="message-media-omitted">📎 Media</div>;
+                          return <div className="message-media-omitted">📎 {t('chats.media.omitted')}</div>;
                         }
                         const mediaSrc = getMediaSrc(mediaInfo);
                         if (!mediaSrc) return null;
@@ -815,7 +864,7 @@ export function Chats() {
                               <div className="message-media-image">
                                 <img
                                   src={mediaSrc}
-                                  alt={mediaInfo.filename || 'WhatsApp Image'}
+                                  alt={mediaInfo.filename || t('chats.media.image')}
                                   className="chat-image-media"
                                   onClick={() => {
                                     const idx = imageMedia.findIndex(x => x.id === msg.id);
@@ -856,6 +905,7 @@ export function Chats() {
                       const reactions = msg.metadata?.reactions || {};
                       const hasReactions = Object.keys(reactions).length > 0;
                       const isRevoked = msg.type === 'revoked';
+                      const isMasked = msg.type === 'masked';
 
                       return (
                         <div
@@ -882,9 +932,13 @@ export function Chats() {
 
                               {isRevoked ? (
                                 <div className="message-text">{t('chats.messageDeleted')}</div>
+                              ) : isMasked ? (
+                                <div className="message-text message-masked">{t('chats.messageMasked')}</div>
                               ) : (
                                 msg.body &&
-                                (!mediaInfo || msg.body !== mediaInfo.filename) && (
+                                (!mediaInfo || msg.body !== mediaInfo.filename) &&
+                                msg.type !== 'location' &&
+                                msg.type !== 'call' && (
                                   <MessageBody text={msg.body} className="message-text" />
                                 )
                               )}

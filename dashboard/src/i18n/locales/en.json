@@ -78,6 +78,15 @@
     "logs": "Logs"
   },
   "chats": {
+    "media": {
+      "location": "Location",
+      "call": "Call",
+      "callMissed": "Missed call",
+      "callVideo": "Video call",
+      "callVideoMissed": "Missed video call",
+      "omitted": "Media",
+      "image": "Image"
+    },
     "subtitle": "Send and reply to WhatsApp messages in real time",
     "noSessionsTitle": "No connected sessions",
     "noSessionsDesc": "Please connect a WhatsApp session from the <1>Sessions</1> menu first to use the chat feature.",
@@ -109,6 +118,7 @@
     "placeholderDesc": "Choose a conversation to read and reply.",
     "deleteConfirm": "Delete this message for everyone?",
     "messageDeleted": "🚫 This message was deleted",
+    "messageMasked": "🔒 Masked by WhatsApp for linked devices — check your primary phone",
     "errors": {
       "loadSessions": "Failed to load sessions",
       "loadChats": "Failed to load chats",
@@ -282,6 +292,24 @@
       "success": "Session has been force-killed. You can restart it now.",
       "failedTitle": "Force-Kill Failed",
       "failed": "Failed to force-kill the session."
+    },
+    "pairing": {
+      "tabQr": "QR Code",
+      "tabPhone": "Link with Phone Number",
+      "phoneLabel": "Phone Number",
+      "phonePlaceholder": "e.g., 919876543210",
+      "phoneHint": "Digits only (no +, spaces, or dashes) in international format (country code + number).",
+      "invalidPhone": "Enter a valid phone number: 6–15 digits, country code first, no symbols.",
+      "generateButton": "Generate Pairing Code",
+      "generating": "Generating pairing code...",
+      "codeLabel": "Your Pairing Code",
+      "changeNumber": "Change Number / Request New Code",
+      "instructions": "Pairing Instructions",
+      "step1": "<strong>1.</strong> Open WhatsApp on your phone",
+      "step2": "<strong>2.</strong> Tap <strong>Menu</strong> or <strong>Settings</strong> and select <strong>Linked Devices</strong>",
+      "step3": "<strong>3.</strong> Tap <strong>Link a Device</strong>, then tap <strong>Link with phone number instead</strong>",
+      "step4": "<strong>4.</strong> Enter the 8-character code shown above on your phone",
+      "waitingConnection": "Waiting for your phone to link…"
     }
   },
   "webhooks": {
@@ -619,16 +647,16 @@
       "queueTitle": "Enable BullMQ Queue System",
       "queueDesc": "Use message queues for reliable message and webhook delivery",
       "statsTitle": "Queue Statistics",
-      "messageQueue": "Message Queue",
       "webhookQueue": "Webhook Queue",
       "pending": "Pending",
       "completed": "Completed",
       "failed": "Failed",
-      "clearFailed": "Clear Failed Jobs",
       "viewBullMq": "View Bull MQ Dashboard",
       "disabledTitle": "Redis is Disabled",
       "disabledDesc": "Enable Redis for caching, session storage, and BullMQ message queues.",
-      "passwordOptional": "(optional)"
+      "passwordOptional": "(optional)",
+      "bullMqUrlCopied": "Bull MQ dashboard URL copied",
+      "bullMqUrlHint": "Open it with an ADMIN API key — a browser tab can't authenticate."
     },
     "storage": {
       "title": "Storage Configuration",
@@ -768,6 +796,65 @@
       "selectSession": "Select a session…",
       "saveOverride": "Save override",
       "clearOverride": "Clear override"
+    },
+    "instances": {
+      "title": "Instances",
+      "description": "Provision per-account instances for this integration. Each instance has its own signing secret and ingress URL.",
+      "create": "Create instance",
+      "empty": "No instances yet. Create one to get an ingress URL and secret.",
+      "loadError": "Failed to load instances.",
+      "allSessions": "All sessions",
+      "enabled": "Enabled",
+      "disabled": "Disabled",
+      "form": {
+        "instanceId": "Instance ID",
+        "instanceIdPlaceholder": "e.g. acme-support",
+        "instanceIdHint": "Letters, numbers, hyphens, underscores (max 64).",
+        "sessionScope": "Session scope (optional)",
+        "sessionScopePlaceholder": "Leave blank for all sessions",
+        "verifyToken": "Verify token (optional)",
+        "verifyTokenPlaceholder": "Token the provider echoes on verification",
+        "config": "Config (optional JSON)",
+        "configPlaceholder": "{ }"
+      },
+      "created": {
+        "title": "Instance created",
+        "hint": "Copy the secret now — it is shown only once.",
+        "secret": "Signing secret",
+        "ingressUrls": "Ingress URL(s)"
+      },
+      "regenerate": {
+        "title": "Regenerate secret",
+        "confirm": "Regenerate the signing secret for {{id}}? The current secret stops working immediately.",
+        "action": "Regenerate"
+      },
+      "edit": { "title": "Edit {{id}}" },
+      "delete": {
+        "title": "Delete instance",
+        "confirm": "Delete instance {{id}}? Its ingress URL and secret stop working immediately.",
+        "action": "Delete"
+      },
+      "actions": {
+        "regenerate": "Regenerate secret",
+        "edit": "Edit",
+        "delete": "Delete",
+        "copy": "Copy",
+        "save": "Save",
+        "enable": "Enable",
+        "disable": "Disable"
+      },
+      "errors": {
+        "invalidId": "Instance ID must be letters, numbers, hyphens or underscores (max 64).",
+        "invalidJson": "Config must be valid JSON.",
+        "duplicateId": "An instance with that ID already exists."
+      },
+      "toasts": {
+        "created": "Instance created",
+        "updated": "Instance updated",
+        "deleted": "Instance deleted",
+        "secretRegenerated": "Secret regenerated",
+        "actionFailed": "Action failed"
+      }
     }
   }
 }

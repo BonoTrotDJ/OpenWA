@@ -8,13 +8,13 @@ import {
   ExternalLink,
   Loader2,
   CheckCircle,
-  Trash2,
   Cpu,
   AlertTriangle,
   Download,
   Upload,
 } from 'lucide-react';
 import { infraApi, API_BASE_URL } from '../services/api';
+import { copyToClipboard } from '../utils/clipboard';
 import { useDocumentTitle } from '../hooks/useDocumentTitle';
 import {
   useInfraStatusQuery,
@@ -123,7 +123,6 @@ export function Infrastructure() {
   });
 
   const [queueStats, setQueueStats] = useState({
-    messages: { pending: 0, completed: 0, failed: 0 } as QueueStats,
     webhooks: { pending: 0, completed: 0, failed: 0 } as QueueStats,
   });
 
@@ -157,7 +156,7 @@ export function Infrastructure() {
   useEffect(() => {
     if (!infraStatus) return;
     setRedisConfig(prev => ({ ...prev, connected: infraStatus.redis.connected }));
-    setQueueStats({ messages: infraStatus.queue.messages, webhooks: infraStatus.queue.webhooks });
+    setQueueStats({ webhooks: infraStatus.queue.webhooks });
   }, [infraStatus]);
 
   // Seed the EDITABLE selections from live /status ONCE (the running selection), guarded so a refetch
@@ -609,20 +608,20 @@ export function Infrastructure() {
             style={{
               padding: '2.5rem',
               textAlign: 'center',
-              background: '#F8FAFC',
+              background: 'var(--bg-light)',
               borderRadius: '12px',
-              border: '1px dashed #E2E8F0',
+              border: '1px dashed var(--border)',
               marginTop: '1rem',
             }}
           >
-            <Database size={32} style={{ color: '#22C55E', marginBottom: '1rem', opacity: 0.7 }} />
-            <p style={{ margin: 0, color: '#475569', fontSize: '0.9375rem', fontWeight: 500 }}>
+            <Database size={32} style={{ color: 'var(--success)', marginBottom: '1rem', opacity: 0.7 }} />
+            <p style={{ margin: 0, color: 'var(--text-secondary)', fontSize: '0.9375rem', fontWeight: 500 }}>
               {t('infrastructure.database.migrationsTitle')}
             </p>
             <p
               style={{
                 margin: '0.75rem 0 0',
-                color: '#22C55E',
+                color: 'var(--success)',
                 fontSize: '0.875rem',
                 fontWeight: 500,
                 display: 'flex',
@@ -634,7 +633,7 @@ export function Infrastructure() {
               <CheckCircle size={16} />
               {t('infrastructure.database.migrationsStatus')}
             </p>
-            <p style={{ margin: '0.5rem 0 0', color: '#64748B', fontSize: '0.8125rem', lineHeight: 1.5 }}>
+            <p style={{ margin: '0.5rem 0 0', color: 'var(--text-muted)', fontSize: '0.8125rem', lineHeight: 1.5 }}>
               {t('infrastructure.database.migrationsHint')}
             </p>
           </div>
@@ -748,12 +747,12 @@ export function Infrastructure() {
               </div>
             </div>
           ) : (
-            <p style={{ margin: '0.5rem 0 0', color: '#64748B', fontSize: '0.8125rem', lineHeight: 1.5 }}>
+            <p style={{ margin: '0.5rem 0 0', color: 'var(--text-muted)', fontSize: '0.8125rem', lineHeight: 1.5 }}>
               {t('infrastructure.engine.noBrowser')}
             </p>
           )}
 
-          <p style={{ margin: '1rem 0 0', color: '#64748B', fontSize: '0.8125rem', lineHeight: 1.5 }}>
+          <p style={{ margin: '1rem 0 0', color: 'var(--text-muted)', fontSize: '0.8125rem', lineHeight: 1.5 }}>
             {t('infrastructure.engine.restartNote')}
           </p>
         </section>
@@ -870,23 +869,6 @@ export function Infrastructure() {
                   <h3>{t('infrastructure.redis.statsTitle')}</h3>
                   <div className="stats-row">
                     <div className="queue-stat-card">
-                      <h4>{t('infrastructure.redis.messageQueue')}</h4>
-                      <div className="stat-values">
-                        <div className="stat-item pending">
-                          <span className="value">{queueStats.messages.pending}</span>
-                          <span className="label">{t('infrastructure.redis.pending')}</span>
-                        </div>
-                        <div className="stat-item completed">
-                          <span className="value">{queueStats.messages.completed.toLocaleString()}</span>
-                          <span className="label">{t('infrastructure.redis.completed')}</span>
-                        </div>
-                        <div className="stat-item failed">
-                          <span className="value">{queueStats.messages.failed}</span>
-                          <span className="label">{t('infrastructure.redis.failed')}</span>
-                        </div>
-                      </div>
-                    </div>
-                    <div className="queue-stat-card">
                       <h4>{t('infrastructure.redis.webhookQueue')}</h4>
                       <div className="stat-values">
                         <div className="stat-item pending">
@@ -905,13 +887,24 @@ export function Infrastructure() {
                     </div>
                   </div>
                   <div className="queue-actions">
-                    <button className="btn-danger-outline">
-                      <Trash2 size={16} />
-                      {t('infrastructure.redis.clearFailed')}
-                    </button>
                     <button
                       className="btn-outline"
-                      onClick={() => window.open(`${API_BASE_URL}/admin/queues`, '_blank')}
+                      onClick={() => {
+                        // The BullBoard route requires an ADMIN API key in the X-API-Key header — a plain
+                        // browser tab can't send one, so copy the URL for use with an authenticated client
+                        // / reverse proxy instead of opening a tab that 401s.
+                        const base = API_BASE_URL.startsWith('http')
+                          ? API_BASE_URL
+                          : `${window.location.origin}${API_BASE_URL}`;
+                        void copyToClipboard(`${base}/admin/queues`).then(ok => {
+                          if (ok) {
+                            toast.success(
+                              t('infrastructure.redis.bullMqUrlCopied'),
+                              t('infrastructure.redis.bullMqUrlHint'),
+                            );
+                          }
+                        });
+                      }}
                     >
                       <ExternalLink size={16} />
                       {t('infrastructure.redis.viewBullMq')}
@@ -926,17 +919,17 @@ export function Infrastructure() {
               style={{
                 padding: '2.5rem',
                 textAlign: 'center',
-                background: '#F8FAFC',
+                background: 'var(--bg-light)',
                 borderRadius: '12px',
-                border: '1px dashed #E2E8F0',
+                border: '1px dashed var(--border)',
                 marginTop: '1rem',
               }}
             >
-              <Server size={32} style={{ color: '#94A3B8', marginBottom: '1rem', opacity: 0.5 }} />
-              <p style={{ margin: 0, color: '#475569', fontSize: '0.9375rem', fontWeight: 500 }}>
+              <Server size={32} style={{ color: 'var(--text-muted)', marginBottom: '1rem', opacity: 0.5 }} />
+              <p style={{ margin: 0, color: 'var(--text-secondary)', fontSize: '0.9375rem', fontWeight: 500 }}>
                 {t('infrastructure.redis.disabledTitle')}
               </p>
-              <p style={{ margin: '0.5rem 0 0', color: '#64748B', fontSize: '0.8125rem', lineHeight: 1.5 }}>
+              <p style={{ margin: '0.5rem 0 0', color: 'var(--text-muted)', fontSize: '0.8125rem', lineHeight: 1.5 }}>
                 {t('infrastructure.redis.disabledDesc')}
               </p>
             </div>
@@ -1087,7 +1080,7 @@ export function Infrastructure() {
             <div className="modal-body" style={{ padding: '2rem' }}>
               {restartStatus === 'idle' && (
                 <>
-                  <p style={{ fontSize: '1rem', color: '#475569', marginBottom: '1.5rem' }}>
+                  <p style={{ fontSize: '1rem', color: 'var(--text-secondary)', marginBottom: '1.5rem' }}>
                     <Trans i18nKey="infrastructure.restart.idleDesc" components={{ code: <code />, br: <br /> }} />
                   </p>
                   {(dbSwitch || storageSwitch) && (
@@ -1120,8 +1113,8 @@ export function Infrastructure() {
               {(restartStatus === 'restarting' || restartStatus === 'waiting') && (
                 <>
                   <div style={{ marginBottom: '1.5rem' }}>
-                    <Loader2 className="animate-spin" size={48} style={{ color: '#22C55E', marginBottom: '1rem' }} />
-                    <p style={{ fontSize: '1.125rem', color: '#1E293B', fontWeight: 500 }}>
+                    <Loader2 className="animate-spin" size={48} style={{ color: 'var(--success)', marginBottom: '1rem' }} />
+                    <p style={{ fontSize: '1.125rem', color: 'var(--text-primary)', fontWeight: 500 }}>
                       {restartCountdown > 0
                         ? t('infrastructure.restart.restartingMsg', { count: restartCountdown })
                         : t('infrastructure.restart.checking')}
@@ -1131,7 +1124,7 @@ export function Infrastructure() {
                     style={{
                       width: '100%',
                       height: '8px',
-                      background: '#E2E8F0',
+                      background: 'var(--border)',
                       borderRadius: '4px',
                       overflow: 'hidden',
                     }}
@@ -1145,7 +1138,7 @@ export function Infrastructure() {
                       }}
                     />
                   </div>
-                  <p style={{ marginTop: '1rem', fontSize: '0.875rem', color: '#64748B' }}>
+                  <p style={{ marginTop: '1rem', fontSize: '0.875rem', color: 'var(--text-muted)' }}>
                     {t('infrastructure.restart.dontClose')}
                   </p>
                 </>
@@ -1153,8 +1146,8 @@ export function Infrastructure() {
 
               {restartStatus === 'success' && (
                 <>
-                  <CheckCircle size={48} style={{ color: '#22C55E', marginBottom: '1rem' }} />
-                  <p style={{ fontSize: '1rem', color: '#475569' }}>
+                  <CheckCircle size={48} style={{ color: 'var(--success)', marginBottom: '1rem' }} />
+                  <p style={{ fontSize: '1rem', color: 'var(--text-secondary)' }}>
                     {t('infrastructure.restart.successMsg')}
                   </p>
                 </>
@@ -1162,7 +1155,7 @@ export function Infrastructure() {
 
               {restartStatus === 'error' && (
                 <>
-                  <p style={{ fontSize: '1rem', color: '#DC2626', marginBottom: '1rem' }}>
+                  <p style={{ fontSize: '1rem', color: 'var(--error)', marginBottom: '1rem' }}>
                     {t('infrastructure.restart.errorMsg')}
                   </p>
                   <button className="btn-primary" onClick={() => window.location.reload()}>

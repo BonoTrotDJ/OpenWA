@@ -1,6 +1,13 @@
-import { Injectable, NotFoundException, Optional, BadRequestException } from '@nestjs/common';
+import {
+  Injectable,
+  NotFoundException,
+  Optional,
+  BadRequestException,
+  OnModuleInit,
+  OnModuleDestroy,
+} from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { FindManyOptions, In, Repository } from 'typeorm';
+import { FindManyOptions, In, LessThan, Repository } from 'typeorm';
 import { ConfigService } from '@nestjs/config';
 import { InjectQueue } from '@nestjs/bullmq';
 import { Queue } from 'bullmq';
@@ -21,6 +28,7 @@ import {
   withSafeFetch,
   isSsrfProtectionEnabled,
   SsrfBlockedError,
+  SSRF_BLOCKED_CLIENT_MESSAGE,
 } from '../../common/security/ssrf-guard';
 import { HookManager } from '../../core/hooks';
 
@@ -45,9 +53,10 @@ export interface WebhookJobData {
 }
 
 @Injectable()
-export class WebhookService {
+export class WebhookService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = createLogger('WebhookService');
   private readonly queueEnabled: boolean;
+  private cleanupTimer?: ReturnType<typeof setInterval>;
 
   constructor(
     @InjectRepository(Webhook, 'data')
@@ -66,6 +75,49 @@ export class WebhookService {
   }
 
   /**
+   * Periodically prune webhook_delivery_failures older than WEBHOOK_FAILURE_RETENTION_DAYS
+   * (default 90; set <= 0 to disable). Runs once at startup, then daily. The table is an append-only
+   * log written on every terminally-failed delivery, so without this it grows without bound under a
+   * receiver outage. (Mirrors AuditService's audit-log retention.)
+   */
+  onModuleInit(): void {
+    const parsed = Number.parseInt(process.env.WEBHOOK_FAILURE_RETENTION_DAYS ?? '', 10);
+    const retentionDays = Number.isInteger(parsed) ? Math.max(0, parsed) : 90;
+    if (retentionDays <= 0) {
+      this.logger.log('Webhook delivery-failure retention disabled (WEBHOOK_FAILURE_RETENTION_DAYS <= 0)');
+      return;
+    }
+    const runPrune = (): void => {
+      this.pruneDeliveryFailures(retentionDays)
+        .then(n => {
+          if (n > 0) this.logger.log(`Pruned ${n} webhook delivery-failure(s) older than ${retentionDays} day(s)`);
+        })
+        .catch(err =>
+          this.logger.error('Webhook delivery-failure cleanup failed', err instanceof Error ? err.stack : String(err)),
+        );
+    };
+    runPrune(); // prune once at startup
+    this.cleanupTimer = setInterval(runPrune, 24 * 60 * 60 * 1000);
+    this.cleanupTimer.unref?.();
+  }
+
+  onModuleDestroy(): void {
+    if (this.cleanupTimer) {
+      clearInterval(this.cleanupTimer);
+    }
+  }
+
+  /**
+   * Delete delivery-failure rows older than the retention window. Returns the number removed.
+   */
+  async pruneDeliveryFailures(olderThanDays: number): Promise<number> {
+    const cutoff = new Date();
+    cutoff.setDate(cutoff.getDate() - olderThanDays);
+    const result = await this.failureRepository.delete({ createdAt: LessThan(cutoff) });
+    return result.affected || 0;
+  }
+
+  /**
    * Reject an internal/unsafe webhook URL at registration, so a bad URL fails
    * synchronously with a 400 instead of silently failing at delivery time. Honors the same
    * SSRF flag + SSRF_ALLOWED_HOSTS escape-hatch as delivery. Maps the guard error to 400.
@@ -76,7 +128,9 @@ export class WebhookService {
       await assertSafeFetchUrl(url);
     } catch (error) {
       if (error instanceof SsrfBlockedError) {
-        throw new BadRequestException(error.message);
+        // The raw message names the resolved internal IP (a recon oracle): log it server-side, return generic.
+        this.logger.warn(`Webhook URL rejected by SSRF guard: ${error.message}`);
+        throw new BadRequestException(SSRF_BLOCKED_CLIENT_MESSAGE);
       }
       throw error;
     }
@@ -246,8 +300,10 @@ export class WebhookService {
     const occurredAt = new Date().toISOString();
     const idempotencyKey = generateIdempotencyKey(event, { ...data, sessionId }, occurredAt);
 
-    // Dispatch to all matching webhooks
-    for (const webhook of matchingWebhooks) {
+    // Dispatch to all matching webhooks concurrently — one slow/hanging receiver must not head-of-line-
+    // block delivery to the sibling webhooks of the same event (the direct/fallback paths await a
+    // recursive retry with backoff sleeps).
+    const tasks = matchingWebhooks.map(async webhook => {
       // Generate unique delivery ID for each webhook
       const deliveryId = generateDeliveryId();
 
@@ -275,7 +331,7 @@ export class WebhookService {
           webhookId: webhook.id,
           action: 'webhook_cancelled_by_plugin',
         });
-        continue;
+        return;
       }
 
       // Use the plugin-modified payload, falling back to the original if a before-hook returned a
@@ -426,7 +482,8 @@ export class WebhookService {
           });
         }
       }
-    }
+    });
+    await Promise.allSettled(tasks);
   }
 
   /**

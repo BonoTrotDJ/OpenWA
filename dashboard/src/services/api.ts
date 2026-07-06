@@ -141,7 +141,10 @@ export const MESSAGE_TYPES = [
   'sticker',
   'location',
   'contact',
+  'poll',
+  'call',
   'revoked',
+  'masked',
   'unknown',
 ] as const;
 export type MessageType = (typeof MESSAGE_TYPES)[number];
@@ -167,6 +170,7 @@ export interface ChatMessage {
     media?: { mimetype: string; filename?: string; data?: string; omitted?: boolean; sizeBytes?: number };
     quotedMessage?: { id: string; body: string };
     reactions?: Record<string, string>;
+    call?: { video: boolean; missed: boolean };
   };
 }
 
@@ -211,7 +215,6 @@ export interface InfraStatus {
   redis: { enabled: boolean; connected: boolean; host: string; port: number; builtIn: boolean };
   queue: {
     enabled: boolean;
-    messages: { pending: number; completed: number; failed: number };
     webhooks: { pending: number; completed: number; failed: number };
   };
   storage: { type: 'local' | 's3'; path?: string; bucket?: string; builtIn: boolean; s3Available?: boolean };
@@ -392,6 +395,11 @@ export const sessionApi = {
   stop: (id: string) => request<Session>(`/sessions/${id}/stop`, { method: 'POST' }),
   forceKill: (id: string) => request<Session>(`/sessions/${id}/force-kill`, { method: 'POST' }),
   getQR: (id: string) => request<{ qrCode: string; status: string }>(`/sessions/${id}/qr`),
+  requestPairingCode: (id: string, phoneNumber: string) =>
+    request<{ pairingCode: string; status: string }>(`/sessions/${id}/pairing-code`, {
+      method: 'POST',
+      body: JSON.stringify({ phoneNumber }),
+    }),
   getStats: () => request<SessionStats>('/sessions/stats/overview'),
   getGroups: (id: string) =>
     request<{ id: string; name: string; linkedParentJID?: string | null }[]>(`/sessions/${id}/groups`),
@@ -703,6 +711,8 @@ export interface Plugin {
   config: Record<string, unknown>;
   builtIn: boolean;
   provides: string[];
+  /** Whether this plugin can host provisioned ingress instances (drives the Instances tab). */
+  ingressCapable: boolean;
   /** Declared config fields, when the plugin exposes a schema (drives the dashboard config form). */
   configSchema?: PluginConfigSchema;
   /** When set, the plugin ships a sandboxed-iframe config editor (preferred over configSchema). */
@@ -797,6 +807,64 @@ export const pluginsApi = {
 };
 
 // =============================================================================
+// Plugin instances API (Integration Fabric provisioning; mirrors src/modules/integration)
+// =============================================================================
+
+export interface IngressUrl {
+  route: string;
+  url: string;
+}
+
+export interface InstanceView {
+  id: string;
+  pluginId: string;
+  instanceId: string;
+  sessionScope: string | null;
+  secret: string; // '***' on reads; plaintext once on create/regenerate
+  verifyToken: string | null;
+  config: Record<string, unknown> | null;
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+  ingressUrls: IngressUrl[];
+}
+
+export type MintedInstance = InstanceView; // same shape; `secret` carries the plaintext once
+
+export interface CreateInstanceInput {
+  instanceId: string;
+  sessionScope?: string;
+  verifyToken?: string;
+  config?: Record<string, unknown>;
+}
+
+export interface UpdateInstanceInput {
+  enabled?: boolean;
+  sessionScope?: string;
+  config?: Record<string, unknown>;
+}
+
+export const pluginInstancesApi = {
+  list: (pluginId: string) => request<InstanceView[]>(`/integration/plugins/${pluginId}/instances`),
+  create: (pluginId: string, body: CreateInstanceInput) =>
+    request<MintedInstance>(`/integration/plugins/${pluginId}/instances`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  regenerateSecret: (pluginId: string, instanceId: string) =>
+    request<MintedInstance>(`/integration/plugins/${pluginId}/instances/${instanceId}/regenerate-secret`, {
+      method: 'POST',
+    }),
+  update: (pluginId: string, instanceId: string, body: UpdateInstanceInput) =>
+    request<InstanceView>(`/integration/plugins/${pluginId}/instances/${instanceId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  remove: (pluginId: string, instanceId: string) =>
+    request<void>(`/integration/plugins/${pluginId}/instances/${instanceId}`, { method: 'DELETE' }),
+};
+
+// =============================================================================
 // Statistics API (mirrors src/modules/stats)
 // =============================================================================
 
@@ -817,7 +885,7 @@ export interface MessageStats {
   timeSeries: MessageTimeSeriesPoint[];
   byType: Record<string, number>;
   bySession: Array<{ sessionId: string; name: string; sent: number; received: number }>;
-  topChats: Array<{ chatId: string; messageCount: number }>;
+  topChats: Array<{ chatId: string; chatName?: string | null; messageCount: number }>;
 }
 
 export const statsApi = {

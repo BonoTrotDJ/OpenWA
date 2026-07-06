@@ -78,6 +78,15 @@
     "logs": "Log"
   },
   "chats": {
+    "media": {
+      "location": "Posizione",
+      "call": "Chiamata",
+      "callMissed": "Chiamata persa",
+      "callVideo": "Videochiamata",
+      "callVideoMissed": "Videochiamata persa",
+      "omitted": "Media",
+      "image": "Immagine"
+    },
     "subtitle": "Invia e rispondi ai messaggi WhatsApp in tempo reale",
     "noSessionsTitle": "Nessuna sessione connessa",
     "noSessionsDesc": "Per utilizzare la funzione chat, connetti prima una sessione WhatsApp dal menu <1>Sessioni</1>.",
@@ -109,6 +118,7 @@
     "placeholderDesc": "Seleziona una chat attiva dalla barra laterale a sinistra per iniziare a leggere e inviare messaggi WhatsApp.",
     "deleteConfirm": "Eliminare questo messaggio per tutti?",
     "messageDeleted": "🚫 Questo messaggio è stato eliminato",
+    "messageMasked": "🔒 Nascosto da WhatsApp sui dispositivi collegati — controlla sul telefono principale",
     "errors": {
       "loadSessions": "Impossibile caricare le sessioni",
       "loadChats": "Impossibile caricare le chat",
@@ -135,7 +145,7 @@
     "connectionError": "Impossibile connettersi al server. Riprova.",
     "help": "Serve aiuto?",
     "viewDocs": "Visualizza la documentazione",
-    "footer": "Fatto con ❤️ da Yudhi Armyndharis e dalla Community di OpenWA",
+    "footer": "Fatto con il ❤️ da Yudhi Armyndharis e dalla Community di OpenWA",
     "version": "v{{version}} · {{date}}"
   },
   "dashboard": {
@@ -282,6 +292,24 @@
       "success": "La sessione è stata terminata forzatamente. Puoi riavviarla ora.",
       "failedTitle": "Terminazione forzata non riuscita",
       "failed": "Impossibile terminare forzatamente la sessione."
+    },
+    "pairing": {
+      "tabQr": "Codice QR",
+      "tabPhone": "Collega con numero di telefono",
+      "phoneLabel": "Numero di Telefono",
+      "phonePlaceholder": "es., 919876543210",
+      "phoneHint": "Solo cifre (senza +, spazi o trattini) in formato internazionale (prefisso del paese + numero).",
+      "invalidPhone": "Inserisci un numero di telefono valido: 6–15 cifre, prefisso del paese per primo, senza simboli.",
+      "generateButton": "Genera codice di abbinamento",
+      "generating": "Generazione del codice di abbinamento in corso...",
+      "codeLabel": "Il tuo codice di abbinamento",
+      "changeNumber": "Cambia numero / Richiedi nuovo codice",
+      "instructions": "Istruzioni per l'abbinamento",
+      "step1": "<strong>1.</strong> Apri WhatsApp sul tuo telefono",
+      "step2": "<strong>2.</strong> Tocca <strong>Menu</strong> o <strong>Impostazioni</strong> e seleziona <strong>Dispositivi collegati</strong>",
+      "step3": "<strong>3.</strong> Tocca <strong>Collega un dispositivo</strong>, poi tocca <strong>Collega con numero di telefono</strong>",
+      "step4": "<strong>4.</strong> Inserisci sul tuo telefono il codice di 8 caratteri mostrato sopra",
+      "waitingConnection": "In attesa del collegamento del tuo telefono…"
     }
   },
   "webhooks": {
@@ -619,16 +647,16 @@
       "queueTitle": "Abilita Sistema di Code BullMQ",
       "queueDesc": "Usa le code di messaggi per una consegna affidabile di messaggi e webhook",
       "statsTitle": "Statistiche delle Code",
-      "messageQueue": "Coda Messaggi",
       "webhookQueue": "Coda Webhook",
       "pending": "In attesa",
       "completed": "Completati",
       "failed": "Falliti",
-      "clearFailed": "Cancella Processi Falliti",
       "viewBullMq": "Visualizza Dashboard BullMQ",
       "disabledTitle": "Redis è Disabilitato",
       "disabledDesc": "Abilita Redis per la cache, lo storage delle sessioni e le code di messaggi BullMQ.",
-      "passwordOptional": "(opzionale)"
+      "passwordOptional": "(opzionale)",
+      "bullMqUrlCopied": "URL della dashboard Bull MQ copiato",
+      "bullMqUrlHint": "Aprilo con una chiave API ADMIN: una scheda del browser non può autenticarsi."
     },
     "storage": {
       "title": "Configurazione di Archiviazione",
@@ -768,6 +796,65 @@
       "selectSession": "Seleziona una sessione…",
       "saveOverride": "Salva override",
       "clearOverride": "Rimuovi override"
+    },
+    "instances": {
+      "title": "Istanze",
+      "description": "Effettua il provisioning di istanze per account per questa integrazione. Ogni istanza ha il proprio segreto di firma e URL di ingresso.",
+      "create": "Crea istanza",
+      "empty": "Nessuna istanza ancora. Creane una per ottenere un URL di ingresso e un segreto.",
+      "loadError": "Impossibile caricare le istanze.",
+      "allSessions": "Tutte le sessioni",
+      "enabled": "Abilitata",
+      "disabled": "Disabilitata",
+      "form": {
+        "instanceId": "ID istanza",
+        "instanceIdPlaceholder": "es. acme-support",
+        "instanceIdHint": "Lettere, numeri, trattini e underscore (max 64).",
+        "sessionScope": "Ambito sessione (opzionale)",
+        "sessionScopePlaceholder": "Lascia vuoto per tutte le sessioni",
+        "verifyToken": "Token di verifica (opzionale)",
+        "verifyTokenPlaceholder": "Token che il provider restituisce durante la verifica",
+        "config": "Configurazione (JSON opzionale)",
+        "configPlaceholder": "{ }"
+      },
+      "created": {
+        "title": "Istanza creata",
+        "hint": "Copia subito il segreto — viene mostrato solo una volta.",
+        "secret": "Segreto di firma",
+        "ingressUrls": "URL di ingresso"
+      },
+      "regenerate": {
+        "title": "Rigenera segreto",
+        "confirm": "Rigenerare il segreto di firma per {{id}}? Il segreto attuale smetterà di funzionare immediatamente.",
+        "action": "Rigenera"
+      },
+      "edit": { "title": "Modifica {{id}}" },
+      "delete": {
+        "title": "Elimina istanza",
+        "confirm": "Eliminare l'istanza {{id}}? Il relativo URL di ingresso e segreto smetteranno di funzionare immediatamente.",
+        "action": "Elimina"
+      },
+      "actions": {
+        "regenerate": "Rigenera segreto",
+        "edit": "Modifica",
+        "delete": "Elimina",
+        "copy": "Copia",
+        "save": "Salva",
+        "enable": "Abilita",
+        "disable": "Disabilita"
+      },
+      "errors": {
+        "invalidId": "L'ID istanza deve contenere lettere, numeri, trattini o underscore (max 64).",
+        "invalidJson": "La configurazione deve essere un JSON valido.",
+        "duplicateId": "Esiste già un'istanza con questo ID."
+      },
+      "toasts": {
+        "created": "Istanza creata",
+        "updated": "Istanza aggiornata",
+        "deleted": "Istanza eliminata",
+        "secretRegenerated": "Segreto rigenerato",
+        "actionFailed": "Azione non riuscita"
+      }
     }
   }
 }

@@ -35,7 +35,9 @@ const TYPE_COLORS: Record<string, string> = {
   video: '#14b8a6',
   sticker: '#ef4444',
   location: '#84cc16',
+  poll: '#6366f1',
   revoked: '#f43f5e',
+  masked: '#8b5cf6',
   unknown: '#64748b',
 };
 
@@ -73,7 +75,7 @@ export function DashboardCharts() {
   const byType = Object.entries(data?.byType ?? {})
     .map(([name, value]) => ({ name, value }))
     .sort((a, b) => b.value - a.value);
-  const topChats = (data?.topChats ?? []).slice(0, 8).map(c => ({ name: shortChat(c.chatId), count: c.messageCount }));
+  const topChats = (data?.topChats ?? []).slice(0, 8).map(c => ({ name: c.chatName || shortChat(c.chatId), count: c.messageCount }));
   const hasData = timeSeries.length > 0 || byType.length > 0 || topChats.length > 0;
 
   return (

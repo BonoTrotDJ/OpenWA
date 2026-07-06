@@ -85,8 +85,12 @@ export function validateEnv(config: EnvConfig): EnvConfig {
     'WEBHOOK_MAX_RETRIES',
     'WEBHOOK_RETRY_DELAY',
     'DATABASE_POOL_SIZE',
+    'DATABASE_STATEMENT_TIMEOUT_MS',
+    'DATABASE_IDLE_TIMEOUT_MS',
+    'DATABASE_CONNECTION_TIMEOUT_MS',
     'REDIS_CONNECT_TIMEOUT_MS',
     'MAX_CONCURRENT_SESSIONS', // 0 = unlimited
+    'INGRESS_INSTANCE_TTL',
   ]) {
     checkNonNegativeInt(key);
   }
@@ -102,7 +106,13 @@ export function validateEnv(config: EnvConfig): EnvConfig {
       errors.push(`${key} must be a positive integer (got "${raw}")`);
     }
   };
-  for (const key of ['RATE_LIMIT_SHORT_LIMIT', 'RATE_LIMIT_MEDIUM_LIMIT', 'RATE_LIMIT_LONG_LIMIT', 'WEBHOOK_TIMEOUT']) {
+  for (const key of [
+    'RATE_LIMIT_SHORT_LIMIT',
+    'RATE_LIMIT_MEDIUM_LIMIT',
+    'RATE_LIMIT_LONG_LIMIT',
+    'WEBHOOK_TIMEOUT',
+    'INGRESS_INSTANCE_LIMIT',
+  ]) {
     checkPositiveInt(key);
   }
 
